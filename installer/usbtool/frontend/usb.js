@@ -562,7 +562,7 @@ function mockApi() {
   let cancelled = false;
   return {
     // "#arm" previews the note an ARM computer shows.
-    Info: async () => ({ version: "1.2", os: "windows", guideUrl: "https://project-july.org/setup", arm: location.hash === "#arm" }),
+    Info: async () => ({ version: "1.3", os: "windows", guideUrl: "https://project-july.org/setup", arm: location.hash === "#arm" }),
     Release: async () => { await wait(400); return { version: "v0.9.0", url: "", sha256: "1db073270cadf6d8cd9f2b49480882ccd3dea2212f28ae8055f1698314ccbe98", size: 1416314880 }; },
     // "#one" leaves Releases out, to preview the latest.json-only screen.
     Releases: location.hash === "#one" ? undefined : async () => {

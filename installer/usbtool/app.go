@@ -81,7 +81,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
 func (a *App) Info() Info {
 	debugf("Info called by the UI")
-	// Releases set ToolVersion to the tag, e.g. "usb-v1.2"; show "1.2".
+	// Releases set ToolVersion to the tag, e.g. "usb-v1.3"; show "1.3".
 	return Info{Version: strings.TrimPrefix(stick.ToolVersion, "usb-v"), OS: runtime.GOOS, GuideURL: guideURL, ARM: stick.HostIsARM()}
 }
 
