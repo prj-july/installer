@@ -122,6 +122,7 @@ func newTestUpdater(t *testing.T, serverURL, publicKey string) *Updater {
 		ConfigPath: configPath, DataDir: filepath.Join(root, "updates"),
 		TokenFile:      filepath.Join(root, "updates", "control-token"),
 		PersistentFile: filepath.Join(root, "system", "chef_update.json"),
+		SystemRoot:     systemRootFor(t, root),
 		AppVersion:     "0.8.1", AllowInsecure: true, SkipPlatform: true,
 		TokenOverride: strings.Repeat("a", 64),
 		Now: func() time.Time {
@@ -132,6 +133,16 @@ func newTestUpdater(t *testing.T, serverURL, publicKey string) *Updater {
 		t.Fatal(err)
 	}
 	return u
+}
+
+// systemRootFor is a stand-in for the oven's /, with an empty /system.
+func systemRootFor(t *testing.T, root string) string {
+	t.Helper()
+	oven := filepath.Join(root, "oven")
+	if err := os.MkdirAll(filepath.Join(oven, "system"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return oven
 }
 
 func publicKeyFor(t *testing.T, priv ed25519.PrivateKey) string {
@@ -149,6 +160,7 @@ func reopenTestUpdater(t *testing.T, previous *Updater, publicKey string) *Updat
 	u, err := newUpdater(updaterOptions{
 		ConfigPath: filepath.Join(root, "updater.json"), DataDir: previous.dataDir,
 		TokenFile: previous.tokenFile, PersistentFile: previous.persistentFile,
+		SystemRoot: previous.systemRoot,
 		AppVersion: "0.8.1", AllowInsecure: true, SkipPlatform: true,
 		TokenOverride: previous.token,
 		Now: func() time.Time {
@@ -226,7 +238,7 @@ func TestUpdaterStagesSignedArtifactAtomicallyAndIdempotently(t *testing.T) {
 	if got := fixture.artifactGets.Load(); got != 2 {
 		t.Fatalf("damaged staged file: artifact downloaded %d times, want 2", got)
 	}
-	if st.State != "staged" || !fileHasSHA256(u.pending.ArtifactFile, st.Pending.ArtifactSHA256) {
+	if st.State != "staged" || !u.recordIntact(u.pending) {
 		t.Fatalf("damaged staged file was not replaced: %+v", st)
 	}
 }
@@ -360,24 +372,35 @@ func TestInstallerMinimumSequenceBlocksReplay(t *testing.T) {
 	}
 }
 
-func TestCorruptAppliedRecordFailsClosed(t *testing.T) {
+// A power cut can damage any of these files. An oven whose updater stays off
+// would have to be opened, so the updater has to carry on.
+func TestDamagedRecordsDoNotDisableUpdates(t *testing.T) {
 	fixture, priv := signedUpdate(t, nil, false)
 	srv := httptest.NewServer(fixture)
 	defer srv.Close()
 	key := publicKeyFor(t, priv)
 	u := newTestUpdater(t, srv.URL, key)
-	if err := os.WriteFile(u.appliedFile, []byte(`{"release":`), 0o644); err != nil {
+	if err := writeJSONAtomic(u.persistentFile, updateRecord{Release: "older", Sequence: 7}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Dir(u.dataDir)
-	_, err := newUpdater(updaterOptions{
-		ConfigPath: filepath.Join(root, "updater.json"), DataDir: u.dataDir,
-		TokenFile: u.tokenFile, PersistentFile: u.persistentFile,
-		AppVersion: "0.8.1", AllowInsecure: true, SkipPlatform: true,
-		TokenOverride: u.token,
-	})
-	if err == nil || !strings.Contains(err.Error(), "read applied update") {
-		t.Fatalf("corrupt applied record did not fail closed: %v", err)
+	for _, path := range []string{u.appliedFile, u.readyFile, u.restoreFile} {
+		if err := os.WriteFile(path, []byte(`{"release":`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u = reopenTestUpdater(t, u, key)
+	if st := u.Status(); !st.Enabled || st.CurrentRelease != "older" || st.Pending != nil {
+		t.Fatalf("unexpected status with damaged records: %+v", st)
+	}
+	if st, err := u.Stage(context.Background()); err != nil || st.State != "staged" {
+		t.Fatalf("could not update with damaged records: %+v %v", st, err)
+	}
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadOrCreateUpdateToken(token, ""); err != nil || !validUpdateToken(got) {
+		t.Fatalf("an empty update password file was not replaced: %q %v", got, err)
 	}
 }
 

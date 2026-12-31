@@ -15,6 +15,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,7 +159,7 @@ func publish(args []string) error {
 	copyArtifacts := fs.Bool("copy", true, "copy artifacts into DIR/artifacts")
 	allowReplace := fs.Bool("allow-replace", false, "allow a local manifest with an equal or newer sequence to be replaced")
 	var artifacts artifactFlags
-	fs.Var(&artifacts, "artifact", "artifact in id=path form (chef=Chef.apk)")
+	fs.Var(&artifacts, "artifact", "artifact in id=path form, repeatable (chef=Chef.apk june-local=june-local-linux-armv7 recipes=upstream-content)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -189,8 +191,16 @@ func publish(args []string) error {
 		if !ok || id == "" || source == "" {
 			return fmt.Errorf("artifact %q must be id=path", spec)
 		}
-		if id != "chef" {
-			return fmt.Errorf("unsupported artifact id %q", id)
+		kind, ok := updatelib.ArtifactTypes[id]
+		if !ok {
+			return fmt.Errorf("unsupported artifact id %q (known: %s)", id, knownArtifacts())
+		}
+		if info, err := os.Stat(source); err == nil && info.IsDir() && kind == updatelib.TypeContent {
+			zipped := filepath.Join(*outDir, "artifacts", id+"-"+strconv.FormatInt(*sequence, 10)+".zip")
+			if err := zipDir(source, zipped); err != nil {
+				return fmt.Errorf("zip %s: %w", source, err)
+			}
+			source = zipped
 		}
 		info, err := os.Stat(source)
 		if err != nil {
@@ -199,25 +209,32 @@ func publish(args []string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("artifact %s is not a regular file", source)
 		}
-		if err := validateAPK(source); err != nil {
-			return err
+		if err := updatelib.ValidateFile(kind, source); err != nil {
+			return fmt.Errorf("%s: %w", source, err)
 		}
 		hash, err := fileSHA256(source)
 		if err != nil {
 			return err
 		}
 		name := filepath.Base(source)
+		if kind == updatelib.TypeBinary && *copyArtifacts {
+			// Every build has the same file name. The server must not hand out
+			// one release's program with another's manifest.
+			name += "-" + strconv.FormatInt(*sequence, 10)
+		}
 		relative := "artifacts/" + name
 		if !updatelib.SafeRelativePath(relative) {
 			return fmt.Errorf("unsafe artifact filename %q", name)
 		}
 		a := updatelib.Artifact{
-			ID: id, Type: "apk", File: relative, Size: info.Size(), SHA256: hash,
-			Target: *target, AppID: *appID, VersionCode: *versionCode,
+			ID: id, Type: kind, File: relative, Size: info.Size(), SHA256: hash, Target: *target,
+		}
+		if id == "chef" {
+			a.AppID, a.VersionCode = *appID, *versionCode
 		}
 		m.Artifacts = append(m.Artifacts, a)
-		if *copyArtifacts {
-			if err := copyAtomic(source, filepath.Join(*outDir, filepath.FromSlash(relative)), 0o644); err != nil {
+		if dest := filepath.Join(*outDir, filepath.FromSlash(relative)); *copyArtifacts && source != dest {
+			if err := copyAtomic(source, dest, 0o644); err != nil {
 				return err
 			}
 		}
@@ -260,25 +277,58 @@ func publish(args []string) error {
 	return nil
 }
 
-func validateAPK(path string) error {
-	zr, err := zip.OpenReader(path)
+func knownArtifacts() string {
+	var ids []string
+	for id := range updatelib.ArtifactTypes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ", ")
+}
+
+// zipDir packs a recipes folder. Names are sorted and times left out, so the
+// same folder always gives the same file and ovens that have it skip it.
+func zipDir(dir, dest string) error {
+	f, err := os.CreateTemp(filepath.Dir(dest), ".recipes-*.zip")
 	if err != nil {
-		return fmt.Errorf("%s is not a ZIP/APK: %w", path, err)
+		return err
 	}
-	defer zr.Close()
-	haveManifest, haveDex := false, false
-	for _, f := range zr.File {
-		switch f.Name {
-		case "AndroidManifest.xml":
-			haveManifest = true
-		case "classes.dex":
-			haveDex = true
+	defer os.Remove(f.Name())
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
 		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", path)
+		}
+		name, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: filepath.ToSlash(name), Method: zip.Deflate})
+		if err != nil {
+			return err
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		_, err = io.Copy(w, in)
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	if !haveManifest || !haveDex {
-		return fmt.Errorf("%s is missing AndroidManifest.xml or classes.dex", path)
+	if err := zw.Close(); err != nil {
+		return err
 	}
-	return nil
+	if err := f.Chmod(0o644); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), dest)
 }
 
 func fileSHA256(path string) (string, error) {

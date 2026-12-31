@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -49,6 +50,7 @@ type Config struct {
 	UpdatesDir           string
 	UpdateTokenFile      string
 	UpdatePersistentFile string
+	UpdateSettle         time.Duration
 	Updater              *Updater
 	ReportURL            string
 	SettingsFile         string // tiny persisted settings file for /local's phone-page toggle
@@ -218,6 +220,7 @@ func main() {
 	for _, ln := range listeners {
 		go func(l net.Listener) { errCh <- srv.Serve(l) }(ln)
 	}
+	go cfg.Updater.watchTrial(context.Background(), cfg.Port, cfg.UpdateSettle)
 	log.Fatal(<-errCh)
 }
 
@@ -274,6 +277,7 @@ func parseFlags() *Config {
 	flag.StringVar(&cfg.UpdatesDir, "updates-dir", "/data/june/updates", "atomic update staging directory")
 	flag.StringVar(&cfg.UpdateTokenFile, "update-token-file", "/data/june/updates/control-token", "per-install wireless update control token")
 	flag.StringVar(&cfg.UpdatePersistentFile, "update-persistent-record", "/system/etc/june/chef_update.json", "release metadata retained beside the persistent Chef APK")
+	flag.DurationVar(&cfg.UpdateSettle, "update-settle", defaultSettle, "how long a new version must work before the oven keeps it")
 	flag.StringVar(&cfg.ReportURL, "report-url", defaultReportURL, "where \"Send report\" on /local posts bug reports")
 	flag.StringVar(&cfg.SettingsFile, "settings-file", defaultSettingsFile, "persisted settings (the /local phone-page toggle)")
 	flag.Parse()

@@ -2,54 +2,50 @@ package main
 
 import (
 	"archive/zip"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"time"
 
 	updatelib "june-golocal/internal/update"
 )
 
-// Two more ways to stage a Chef APK from /local, both behind the same HTTPS + update
-// password checks as check/stage and both through the same boot-time transaction:
+// Two more changes from /local, both behind the same HTTPS + update password checks as
+// check/stage and both put in place by june_reaper.sh at the next start:
 //
 //   POST /local/update/upload   body: a signed bundle ZIP (manifest.json, manifest.sig and the
-//                               artifact the manifest names). Verified exactly like a download.
-//   POST /local/update/restore  stages the Chef APK june_reaper.sh replaced at the last update
-//                               (/data/june/chef_stock_backup.apk).
+//                               artifacts the manifest names). Verified exactly like a download.
+//   POST /local/update/restore  asks for everything the last update replaced
+//                               (/system/etc/june/update/previous) to be put back.
 //
 // A restore keeps the current release sequence, so going back never re-opens older signed
 // releases: the next update has to be newer than the one that was undone.
 
 const (
 	restoreArtifactID = "chef-restore"
-	// A bundle is the signed APK plus two small files; the APK limit is the manifest's.
-	maxUploadBytes = updatelib.MaxArtifactBytes + updatelib.MaxManifestBytes + 1<<20
+	// One upload holds the largest app, the recipes and the small programs.
+	maxUploadBytes = 2 * updatelib.MaxArtifactBytes
 )
 
-// UpdateRestore describes the backup /local can go back to.
+// UpdateRestore describes the version /local can go back to.
 type UpdateRestore struct {
-	Undoes     string `json:"undoes"`
-	BackupSize int64  `json:"backup_size"`
-	BackupAt   string `json:"backup_at,omitempty"`
+	Undoes string `json:"undoes"`
 }
 
-// restoreOffer is non-nil only when a wireless update was applied (so the backup is the app
-// from before it) and that backup is still on the oven. After a restore the backup holds the
-// update that was undone, so it is not offered again.
+// restoreOffer is non-nil only when a wireless update was applied and june_reaper.sh still has
+// what it replaced. It throws that away after a restore, so a restore is not offered twice.
 func (u *Updater) restoreOffer() *UpdateRestore {
-	if u.applied == nil || u.applied.ArtifactID == restoreArtifactID || u.backupFile == "" {
+	var undoes updateRecord
+	if _, err := os.Stat(filepath.Join(u.stateDir, "previous", "complete")); err != nil {
 		return nil
 	}
-	st, err := os.Lstat(u.backupFile)
-	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+	if err := readJSONFile(filepath.Join(u.stateDir, "previous", "new.json"), &undoes); err != nil || undoes.Release == "" {
 		return nil
 	}
-	return &UpdateRestore{Undoes: u.applied.Release, BackupSize: st.Size(), BackupAt: st.ModTime().UTC().Format(time.RFC3339)}
+	return &UpdateRestore{Undoes: undoes.Release}
 }
 
 func (u *Updater) RestoreBackup() (UpdateStatus, error) {
@@ -58,55 +54,40 @@ func (u *Updater) RestoreBackup() (UpdateStatus, error) {
 	}
 	u.opMu.Lock()
 	defer u.opMu.Unlock()
-	u.mu.RLock()
-	offer, applied, pending := u.restoreOffer(), u.applied, u.pending
-	u.mu.RUnlock()
+	offer := u.restoreOffer()
 	if offer == nil {
-		err := errors.New("there is no earlier app on this oven to go back to")
+		return u.Status(), errors.New("there is no earlier version on this oven to go back to")
+	}
+	u.mu.RLock()
+	applied, pending := u.applied, u.pending
+	u.mu.RUnlock()
+	if pending != nil && pending.ArtifactID == restoreArtifactID {
+		return u.Status(), nil
+	}
+	record := &updateRecord{
+		Release: "Back to the version before " + offer.Undoes, Sequence: u.currentSequence(),
+		Channel: u.config.Channel, PublishedAt: u.now().UTC().Format(time.RFC3339),
+		Notes:      "Restored from this oven's own copy, kept when " + offer.Undoes + " was installed.",
+		ArtifactID: restoreArtifactID, StagedAt: u.now().UTC().Format(time.RFC3339),
+	}
+	if applied != nil && applied.Sequence > record.Sequence {
+		record.Sequence = applied.Sequence
+	}
+	var before updateRecord
+	if err := readJSONFile(filepath.Join(u.stateDir, "previous", "applied.json"), &before); err == nil {
+		record.Components = before.Components
+	}
+	// The request replaces a staged update, so drop that one's marker first.
+	if err := os.Remove(u.readyFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return u.Status(), err
 	}
-	fail := func(err error) (UpdateStatus, error) {
+	if err := writeJSONAtomic(u.restoreFile, record, 0o644); err != nil {
 		u.setError(fmt.Errorf("restore: %w", err))
 		return u.Status(), err
 	}
-	if err := validateAPK(u.backupFile); err != nil {
-		return fail(err)
-	}
-	f, err := os.Open(u.backupFile)
-	if err != nil {
-		return fail(err)
-	}
-	h := sha256.New()
-	size, err := io.Copy(h, f)
-	f.Close()
-	if err != nil {
-		return fail(err)
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
-	if pending != nil && pending.ArtifactID == restoreArtifactID && pending.ArtifactSHA256 == sum {
-		return u.Status(), nil
-	}
-	artifact := updatelib.Artifact{ID: "chef", Type: "apk", Size: size, SHA256: sum}
-	record := &updateRecord{
-		Release: "Back to the app before " + applied.Release, Channel: applied.Channel,
-		Sequence: applied.Sequence, PublishedAt: offer.BackupAt,
-		Notes:      "Restored from this oven's own backup, taken when " + applied.Release + " was installed.",
-		ArtifactID: restoreArtifactID, ArtifactSize: size, ArtifactSHA256: sum,
-	}
-	err = u.commitTransaction(record, pending, func(txnDir string) error {
-		f, err := os.Open(u.backupFile)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		// Checked against the hash taken above, so a backup that changes in between is refused.
-		_, err = writeVerifiedArtifact(f, artifact, txnDir)
-		return err
-	})
-	if err != nil {
-		return fail(err)
-	}
-	logLine("[update] restore staged: back to the app before %s", applied.Release)
+	u.removePreviousTransaction(pending)
+	u.setPending(record)
+	logLine("[update] restore requested: back to the version before %s", offer.Undoes)
 	return u.Status(), nil
 }
 
@@ -123,7 +104,7 @@ func (u *Updater) StageFile(body io.Reader) (UpdateStatus, error) {
 		u.setError(err)
 		return u.Status(), err
 	}
-	if err := ensureUpdateFreeSpace(u.transactionsDir, maxUploadBytes/2); err != nil {
+	if err := requireFree(u.transactionsDir, updateStageFreeOverhead); err != nil {
 		return fail(err)
 	}
 	tmp, err := os.CreateTemp(u.transactionsDir, ".upload-*.zip")
@@ -189,41 +170,18 @@ func (u *Updater) StageFile(body io.Reader) (UpdateStatus, error) {
 	if manifest.Sequence <= u.currentSequence() {
 		return fail(fmt.Errorf("%s is not newer than what this oven has; it never goes back to an older release", manifest.Release))
 	}
-	artifact := manifest.Artifacts[0]
-	if artifact.ID != "chef" || artifact.Type != "apk" || !updatelib.SafeRelativePath(artifact.File) {
-		return fail(errors.New("unsupported artifact"))
-	}
-	apk := files[inBundle(artifact.File)]
-	if apk == nil {
-		return fail(fmt.Errorf("the bundle is missing %s", artifact.File))
-	}
-	manifestHash := sha256.Sum256(manifestRaw)
-	signatureHash := sha256.Sum256(signatureEncoded)
-	record := &updateRecord{
-		Release: manifest.Release, Channel: manifest.Channel, Sequence: manifest.Sequence,
-		PublishedAt: manifest.PublishedAt, Notes: manifest.Notes,
-		ArtifactID: artifact.ID, ArtifactSize: artifact.Size, ArtifactSHA256: artifact.SHA256,
-		AppID: artifact.AppID, VersionCode: artifact.VersionCode,
-		ManifestSHA256: hex.EncodeToString(manifestHash[:]), SignatureSHA256: hex.EncodeToString(signatureHash[:]),
-	}
-	u.mu.RLock()
-	pending := u.pending
-	u.mu.RUnlock()
-	err = u.commitTransaction(record, pending, func(txnDir string) error {
-		rc, err := apk.Open()
-		if err != nil {
-			return err
+	needed := u.neededArtifacts(manifest)
+	for _, a := range needed {
+		if files[inBundle(a.File)] == nil {
+			return fail(fmt.Errorf("the bundle is missing %s", a.File))
 		}
-		defer rc.Close()
-		_, err = writeVerifiedArtifact(rc, artifact, txnDir)
-		return err
+	}
+	err = u.stageRelease(manifest, manifestRaw, signatureEncoded, needed, func(a updatelib.Artifact) (io.ReadCloser, error) {
+		return files[inBundle(a.File)].Open()
 	})
 	if err != nil {
 		return fail(err)
 	}
-	u.mu.Lock()
-	u.status.Available = releaseFromManifest(manifest, artifact, u.now().UTC())
-	u.mu.Unlock()
 	logLine("[update] staged %s from an uploaded bundle", manifest.Release)
 	return u.Status(), nil
 }

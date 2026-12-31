@@ -260,6 +260,13 @@ function updateLabel(u) {
   };
   return labels[u.state] || 'Unknown';
 }
+function updateTrialNote(u) {
+  if (u.trial && u.trial.state === 'undoing') return `<div class="notice bad"><b>The last update didn't work</b><br>Restart the oven when it is not cooking. It puts the version from before back while it starts.</div>`;
+  if (u.trial) return `<div class="notice">Checking ${esc(u.current_release || 'the new version')}. The oven keeps it once it has worked for a few minutes, and goes back by itself if it doesn't.</div>`;
+  if (u.failed) return `<div class="notice bad"><b>${esc(u.failed.release)} didn't work on this oven</b><br>The oven put the version from before back on ${esc(u.failed.at)}. Use <b>Report a problem</b> on this page so we can look at it.</div>`;
+  return '';
+}
+function updateParts(a) { return (a.parts || []).map(p => esc(p.name)).join(', '); }
 function updateNeedsYou(u) { return u.state === 'update-available' || u.state === 'staged' || u.state === 'error'; }
 function cookSub(c) {
   c = c || {};
@@ -315,26 +322,26 @@ function updatesPanel(upd, secure) {
     html += `<label class="field"><span>Update password or oven code</span><input id="update-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Code from the oven, or the password from the stick"></label>` +
       `<p class="note">Easiest: on the oven, open the <b>Project July</b> tile and scan its QR code, or type the code it shows. The full password is also on the stick you installed with, in <span class="mono">june-logs/update-token.txt</span>.</p><div style="height:12px"></div>`;
   }
-  html += `<ol class="steps">` +
+  html += updateTrialNote(upd) + `<ol class="steps">` +
     `<li class="${cls(1)}"><span class="n">${step > 1 ? '✓' : '1'}</span><div><b>Check for an update</b>` +
       `<div class="d">Installed: ${esc(upd.current_release || 'installer baseline')} on the ${esc(upd.channel || 'stable')} channel. ${checked}</div>` +
       `<div class="actions"><button class="btn ${step === 1 ? 'ember' : 'ghost'}" type="button" data-update="check" ${can ? '' : 'disabled'}>Check now</button></div></div></li>` +
     `<li class="${cls(2)}"><span class="n">${step > 2 ? '✓' : '2'}</span><div><b>${hasUpdate ? 'Download ' + esc(avail.release) + ' and get it ready' : 'Download and get it ready'}</b>` +
-      `<div class="d">${hasUpdate ? esc(bytes(avail.artifact_size)) + '. The oven checks the signature and the file before keeping it, and nothing changes until you restart.' : 'Shows up here when there is an update.'}</div>` +
+      `<div class="d">${hasUpdate ? (updateParts(avail) ? updateParts(avail) + ', ' : '') + esc(bytes(avail.artifact_size)) + '. The oven checks the signature and the file before keeping it, and nothing changes until you restart.' : 'Shows up here when there is an update.'}</div>` +
       (avail.notes && hasUpdate ? `<div class="notice">${esc(avail.notes)}</div>` : '') +
       (hasUpdate ? `<div class="actions"><button class="btn ember" type="button" data-update="stage" ${can ? '' : 'disabled'}>Download and get ready</button></div>` : '') +
       `</div></li>` +
     `<li class="${cls(3)}"><span class="n">3</span><div><b>Restart the oven to finish</b>` +
-      `<div class="d">${staged ? esc(pending.release) + ' is downloaded and checked. Turn the oven off and on at the wall when it is not cooking. It keeps the current app as a backup and goes back to it if the new one fails to start.' : 'The update is put in place while the oven starts up.'}</div></div></li>` +
+      `<div class="d">${staged ? esc(pending.release) + ' is downloaded and checked. Turn the oven off and on at the wall when it is not cooking. It keeps the current version and goes back to it by itself if the new one doesn\'t work.' : 'The update is put in place while the oven starts up.'}</div></div></li>` +
     `</ol><div id="update-msg" class="notice" hidden></div>`;
   if (upd.last_error && upd.enabled) html += `<div class="notice bad"><b>Last update problem</b><br>${esc(upd.last_error)}</div>`;
   if (upd.enabled) {
     const restore = upd.restore;
     html += `<div class="cards">` +
-      `<div class="card"><b>Go back to the previous app</b>` +
-      (restore ? `<div class="d">Puts back the app this oven was running before ${esc(restore.undoes)}, from the copy it kept when that update went in. Use it if the update misbehaves. Restart the oven to finish.</div>` +
+      `<div class="card"><b>Go back to the previous version</b>` +
+      (restore ? `<div class="d">Puts back what this oven was running before ${esc(restore.undoes)}, from the copy it kept when that update went in. Use it if the update misbehaves. Restart the oven to finish.</div>` +
         `<div class="actions"><button class="btn ghost" type="button" data-update="restore" ${can && !staged ? '' : 'disabled'}>Go back</button></div>`
-        : `<div class="d">Available after a wireless update: the oven keeps a copy of the app it replaced, and you can go back to it here.</div>`) +
+        : `<div class="d">Available after a wireless update: the oven keeps a copy of what it replaced, and you can go back to it here.</div>`) +
       `</div>` +
       `<div class="card"><b>Install from a file</b><div class="d">For an update bundle (.zip) from Project July, when the oven can't reach the internet. The oven checks the signature exactly like a download and never installs an older release.</div>` +
         `<div class="actions"><label class="btn ghost ${can ? '' : 'off'}"><input type="file" id="update-file" accept=".zip,application/zip" hidden ${can ? '' : 'disabled'}>Choose file…</label></div></div>` +
@@ -452,10 +459,10 @@ async function runUpdateAction(action, file) {
   }
   updateToken = token;
   try { sessionStorage.setItem(UPDATE_TOKEN_KEY, token); } catch (e) {}
-  if (action === 'restore' && !window.confirm('Go back to the previous app? It is put in place the next time the oven restarts.')) return;
+  if (action === 'restore' && !window.confirm('Go back to the previous version? It is put in place the next time the oven restarts.')) return;
   document.querySelectorAll('[data-update]').forEach(b => { b.disabled = true; });
   setUpdateMessage({ check: 'Checking for an update…', stage: 'Downloading and checking the update…',
-    restore: 'Getting the previous app ready…', upload: 'Uploading and checking the file…' }[action], false);
+    restore: 'Getting the previous version ready…', upload: 'Uploading and checking the file…' }[action], false);
   try {
     const headers = { 'X-June-Update-Token': token };
     if (file) headers['Content-Type'] = 'application/zip';

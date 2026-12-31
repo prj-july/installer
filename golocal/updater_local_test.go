@@ -106,7 +106,7 @@ func applyPending(t *testing.T, u *Updater) {
 	_ = os.Remove(u.readyFile)
 }
 
-func TestRestoreBackupKeepsSequence(t *testing.T) {
+func TestRestoreRequestKeepsSequence(t *testing.T) {
 	fixture, priv := signedUpdate(t, nil, false)
 	u := newTestUpdater(t, "http://127.0.0.1:1", publicKeyFor(t, priv))
 	if st := u.Status(); st.Restore != nil {
@@ -115,19 +115,13 @@ func TestRestoreBackupKeepsSequence(t *testing.T) {
 	if _, err := u.RestoreBackup(); err == nil {
 		t.Fatal("restore without an applied update should fail")
 	}
-
 	if _, err := u.StageFile(bytes.NewReader(bundleZip(t, "", fixtureFiles(fixture)))); err != nil {
 		t.Fatal(err)
 	}
+	keepPrevious(t, u, updateRecord{Release: "older", Sequence: 5, Components: map[string]string{"chef": "old"}})
 	applyPending(t, u)
-	backup := testAPK(t)
-	backup = append(backup[:0:0], backup...)
-	if err := os.WriteFile(u.backupFile, backup, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	u = reopenTestUpdater(t, u, publicKeyFor(t, priv))
-	st := u.Status()
-	if st.Restore == nil || st.Restore.Undoes != "2026.10.24-test" {
+	if st := u.Status(); st.Restore == nil || st.Restore.Undoes != "2026.10.24-test" {
 		t.Fatalf("restore not offered after an update: %+v", st)
 	}
 	st, err := u.RestoreBackup()
@@ -135,23 +129,40 @@ func TestRestoreBackupKeepsSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st.State != "staged" || st.Pending == nil || st.Pending.Sequence != 2026102402 {
-		t.Fatalf("restore should stage at the current sequence: %+v", st)
+		t.Fatalf("restore should wait at the current sequence: %+v", st)
 	}
-	if u.pending.ArtifactID != restoreArtifactID {
-		t.Fatalf("restore record id = %q", u.pending.ArtifactID)
-	}
-	staged, _ := os.ReadFile(u.pending.ArtifactFile)
-	if !bytes.Equal(staged, backup) {
-		t.Fatal("staged restore is not the backup")
+	var request updateRecord
+	if err := readJSONFile(u.restoreFile, &request); err != nil || request.Components["chef"] != "old" {
+		t.Fatalf("restore request = %+v, %v", request, err)
 	}
 
-	applyPending(t, u)
+	// What june_reaper.sh does with the request.
+	if err := os.Rename(u.restoreFile, u.appliedFile); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(u.persistentFile)
+	_ = os.RemoveAll(u.stateDir)
 	u = reopenTestUpdater(t, u, publicKeyFor(t, priv))
-	if st := u.Status(); st.Restore != nil {
-		t.Fatalf("restore offered again right after a restore: %+v", st.Restore)
+	if st := u.Status(); st.Restore != nil || st.Pending != nil {
+		t.Fatalf("restore offered again right after a restore: %+v", st)
 	}
 	if got := u.currentSequence(); got != 2026102402 {
 		t.Fatalf("restore lowered the sequence floor to %d", got)
+	}
+}
+
+// keepPrevious writes what june_reaper.sh keeps when it installs the pending release.
+func keepPrevious(t *testing.T, u *Updater, before updateRecord) {
+	t.Helper()
+	dir := filepath.Join(u.stateDir, "previous")
+	if err := writeJSONAtomic(filepath.Join(dir, "new.json"), u.pending, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONAtomic(filepath.Join(dir, "applied.json"), before, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTextAtomic(filepath.Join(dir, "complete"), "1\n", 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
