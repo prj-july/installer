@@ -185,7 +185,14 @@ require_block_device() {
 
 cleanup() {
   umount "$APP_MNT" "$UDA_MNT" "$SAP_MNT" 2>/dev/null || true
-  losetup -d "${LOOP_APP:-}" "${LOOP_UDA:-}" "${LOOP_SAP:-}" 2>/dev/null || true
+  # One at a time: losetup gives up on the first empty name, which left the
+  # oven's disk attached after a failed install.
+  local loop
+  for loop in "${LOOP_APP:-}" "${LOOP_UDA:-}" "${LOOP_SAP:-}"; do
+    if [ -n "$loop" ]; then
+      losetup -d "$loop" 2>/dev/null || true
+    fi
+  done
   if [ -n "${IDENTITY_TMP_DIR:-}" ]; then
     rm -rf "$IDENTITY_TMP_DIR"
   fi
