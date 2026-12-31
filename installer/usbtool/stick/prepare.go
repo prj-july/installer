@@ -32,7 +32,18 @@ type Progress struct {
 	Detail   string  `json:"detail"`
 }
 
-var stepWeight = []float64{0.05, 0.55, 0.33, 0.02, 0.05}
+// stepWeight is each step's share of the whole job.  Erasing makes the first
+// step much longer than finding the partitions of an existing June stick.
+func stepWeight(m Mode) []float64 {
+	if m == Fresh {
+		return []float64{0.15, 0.49, 0.29, 0.02, 0.05}
+	}
+	return []float64{0.05, 0.55, 0.33, 0.02, 0.05}
+}
+
+// eraseFraction estimates how far erasing is after n lines of output.  The
+// tools don't say how much is left, so it slows down and never reaches 1.
+func eraseFraction(n int) float64 { return float64(n) / float64(n+6) }
 
 // Options describes one preparation run.
 type Options struct {
@@ -91,12 +102,13 @@ func prepare(ctx context.Context, o Options, r *Result) error {
 		if o.Progress == nil {
 			return
 		}
+		weight := stepWeight(o.Mode)
 		overall := 0.0
 		for i := 0; i < step; i++ {
-			overall += stepWeight[i]
+			overall += weight[i]
 		}
 		if frac > 0 {
-			overall += stepWeight[step] * frac
+			overall += weight[step] * frac
 		}
 		o.Progress(Progress{Step: step, Fraction: frac, Overall: overall, Detail: detail})
 	}
@@ -133,10 +145,11 @@ func prepare(ctx context.Context, o Options, r *Result) error {
 	case Fresh:
 		report(0, -1, "Erasing and partitioning "+now.Name)
 		logf("Erasing %s (%s, %s) and creating %s + %s", now.Name, HumanSize(now.Size), now.Device, BootLabel, DataLabel)
-		// This can take a minute or two; show each part under the bar.
+		lines := 0
 		m, err = partition(ctx, now, func(format string, a ...any) {
 			logf(format, a...)
-			report(0, -1, fmt.Sprintf(format, a...))
+			lines++
+			report(0, eraseFraction(lines), fmt.Sprintf(format, a...))
 		})
 	case Update:
 		if !now.JuneStick {

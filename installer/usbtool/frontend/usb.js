@@ -67,7 +67,7 @@ const ui = {
   bytes: null,           // {done, total, phase, t0}
   drives: null, drivesErr: "", showAll: false, sel: "",
   mode: "fresh", ack: false,
-  steps: [], progress: null, log: [], logOpen: false, error: "",
+  steps: [], progress: null, runT0: 0, log: [], logOpen: false, error: "",
   result: { ejected: false, ejectError: "" },
 };
 
@@ -356,7 +356,11 @@ function updateRun() {
   set("r-st", `${MARK.run}<span>${esc(ui.steps[p.step] || "Working")}</span>`);
   const bar = $("#r-bar");
   if (bar) bar.style.setProperty("--p", p.overall.toFixed(4));
-  set("r-facts", esc(p.detail || ""));
+  // Erasing reports little and can seem stuck, so it gets a running clock.
+  const secs = Math.floor((Date.now() - ui.runT0) / 1000);
+  set("r-facts", p.step === 0 && ui.mode === "fresh"
+    ? `<b>Erasing · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}</b> · this can take a few minutes, and the percentage may stop for a while.<br>${esc(p.detail || "")}`
+    : esc(p.detail || ""));
   set("r-tracker", ui.steps.map((s, i) => {
     const cls = i < p.step ? "done" : i === p.step ? "on" : "";
     return `<li class="${cls}"${cls === "on" ? ' aria-current="step"' : ""}><span class="n">${i < p.step ? CHECK : ""}</span><span>${esc(s)}</span></li>`;
@@ -373,10 +377,16 @@ function updateRun() {
 /* ---- Actions ----------------------------------------------------------- */
 
 let drivePoll = 0;
+let runClock = 0;
 
 function show(view) {
   ui.view = view;
   clearInterval(drivePoll);
+  clearInterval(runClock);
+  if (view === "run") {
+    ui.runT0 = Date.now();
+    runClock = setInterval(updateRun, 1000);
+  }
   if (view === "drives") {
     refreshDrives();
     drivePoll = setInterval(refreshDrives, 2000);
