@@ -90,6 +90,14 @@ known-good Ventoy stick on BIOS-only machines (Ventoy boots both UEFI and
 legacy BIOS). Eject the stick from Finder before unplugging it after a failing
 run, since the automatic eject was skipped.
 
+## Windows: "You need to format the disk" while the stick is made (fixed)
+
+June USB 1.2 and older could make Explorer open the stick several times and
+offer to format it. Windows gives a new partition a drive letter before it is
+formatted, and AutoPlay opened it right then. Choosing Cancel is safe. Current
+builds pause AutoPlay (the `ShellHWDetection` service) while the stick is
+partitioned and formatted, and turn it back on right after.
+
 ## Test without a real stick (Linux/WSL, as root)
 
 ```sh
@@ -100,7 +108,9 @@ losetup -d $L
 qemu-system-x86_64 -m 4096 -drive if=none,id=u,format=raw,file=stick.img -device qemu-xhci -device usb-storage,drive=u
 ```
 
-On Windows, `JUNE_USB_ALLOW_VHD=1` lists attached VHDs.
+On Windows, `JUNE_USB_ALLOW_VHD=1` lists attached VHDs. With `JUNE_TEST_DISK`
+set to a VHD's disk number, `go test ./stick -run TestPartitionDisk` (elevated)
+erases and partitions it.
 
 ## Release manifest
 

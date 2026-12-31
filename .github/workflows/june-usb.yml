@@ -66,6 +66,16 @@ jobs:
         with:
           go-version-file: installer/usbtool/go.mod
           cache-dependency-path: installer/usbtool/go.sum
+      - name: Partition a virtual disk
+        shell: pwsh
+        run: |
+          $vhd = "$env:RUNNER_TEMP\stick.vhd"
+          "create vdisk file=`"$vhd`" maximum=20000 type=expandable`nselect vdisk file=`"$vhd`"`nattach vdisk" | Set-Content "$env:RUNNER_TEMP\attach.txt"
+          diskpart /s "$env:RUNNER_TEMP\attach.txt"
+          Start-Sleep 3
+          $env:JUNE_USB_ALLOW_VHD = '1'
+          $env:JUNE_TEST_DISK = [string]@(Get-Disk | Where-Object BusType -eq 'File Backed Virtual')[0].Number
+          go test ./stick -run TestPartitionDisk -v
       - run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
       - name: Build
         run: wails build -platform windows/amd64 -skipbindings -trimpath -ldflags "-X june-usb/stick.ToolVersion=${{ env.TOOL_VERSION }}"

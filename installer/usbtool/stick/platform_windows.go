@@ -161,12 +161,42 @@ exit
 		return nil, err
 	}
 	f.Close()
+	defer pauseAutoPlay(ctx, logf)()
 	out, err := hidden(exec.CommandContext(ctx, "diskpart.exe", "/s", f.Name())).CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("diskpart could not prepare disk %d: %s", n, lastLines(string(out), 4))
 	}
 	logf("diskpart: %s", lastLines(string(out), 1))
 	return juneLetters(ctx, n)
+}
+
+// pauseAutoPlay stops Windows' Shell Hardware Detection service and returns a
+// function that starts it again.  A stick gets a drive letter as soon as a
+// partition is created, before it is formatted.  AutoPlay then opens it in
+// Explorer, which asks to format the disk while diskpart is doing just that.
+// Only the running service is stopped, so if June USB is killed in between,
+// AutoPlay is back after a restart.  Failing to stop it is not an error: the
+// stick still works, the prompts just show.
+func pauseAutoPlay(ctx context.Context, logf func(string, ...any)) func() {
+	out, err := powershell(ctx, `
+if ((Get-Service ShellHWDetection).Status -eq 'Running') {
+  Stop-Service ShellHWDetection -Force -WarningAction SilentlyContinue
+  'stopped'
+}`)
+	if err != nil {
+		logf("Could not pause AutoPlay; if Windows offers to format the stick, choose Cancel (%v)", err)
+	}
+	// After an error the service may still be stopping, so start it anyway.
+	if err == nil && strings.TrimSpace(string(out)) != "stopped" {
+		return func() {}
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := powershell(ctx, "Start-Service ShellHWDetection -WarningAction SilentlyContinue"); err != nil {
+			logf("Could not turn AutoPlay back on; it returns when Windows restarts (%v)", err)
+		}
+	}
 }
 
 func locate(ctx context.Context, d Drive, logf func(string, ...any)) (*mounts, error) {
