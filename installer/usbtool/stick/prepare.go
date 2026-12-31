@@ -133,7 +133,11 @@ func prepare(ctx context.Context, o Options, r *Result) error {
 	case Fresh:
 		report(0, -1, "Erasing and partitioning "+now.Name)
 		logf("Erasing %s (%s, %s) and creating %s + %s", now.Name, HumanSize(now.Size), now.Device, BootLabel, DataLabel)
-		m, err = partition(ctx, now, logf)
+		// This can take a minute or two; show each part under the bar.
+		m, err = partition(ctx, now, func(format string, a ...any) {
+			logf(format, a...)
+			report(0, -1, fmt.Sprintf(format, a...))
+		})
 	case Update:
 		if !now.JuneStick {
 			return errors.New("this drive is not a June stick; choose \"Erase\" instead")

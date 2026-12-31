@@ -360,7 +360,9 @@ func (a *App) Prepare(drive stick.Drive, mode string) (stick.Result, error) {
 	res, err := stick.Prepare(context.Background(), stick.Options{
 		Drive: drive, ISOPath: iso.Path, Mode: stick.Mode(mode),
 		Progress: func(p stick.Progress) { wr.EventsEmit(a.ctx, "progress", p) },
-		Log:      func(s string) { wr.EventsEmit(a.ctx, "log", s) },
+		Log: func(s string) {
+			wr.EventsEmit(a.ctx, "log", fmt.Sprintf("%5.1fs  %s", time.Since(start).Seconds(), s))
+		},
 	})
 	if err == nil {
 		wr.EventsEmit(a.ctx, "log", "Finished in "+time.Since(start).Round(time.Second).String())

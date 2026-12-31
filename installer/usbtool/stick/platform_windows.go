@@ -162,12 +162,42 @@ exit
 	}
 	f.Close()
 	defer pauseAutoPlay(ctx, logf)()
-	out, err := hidden(exec.CommandContext(ctx, "diskpart.exe", "/s", f.Name())).CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("diskpart could not prepare disk %d: %s", n, lastLines(string(out), 4))
+	logf("Running diskpart")
+	out := &lineLogger{log: func(l string) { logf("diskpart: %s", l) }}
+	cmd := hidden(exec.CommandContext(ctx, "diskpart.exe", "/s", f.Name()))
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("diskpart could not prepare disk %d: %s", n, lastLines(out.all.String(), 4))
 	}
-	logf("diskpart: %s", lastLines(string(out), 1))
+	logf("Finding the new partitions")
 	return juneLetters(ctx, n)
+}
+
+// lineLogger logs a command's output line by line as it arrives, without the
+// percentages that diskpart's format rewrites in place.
+type lineLogger struct {
+	all  bytes.Buffer
+	part []byte
+	log  func(string)
+}
+
+func (w *lineLogger) Write(p []byte) (int, error) {
+	w.all.Write(p)
+	w.part = append(w.part, p...)
+	for {
+		i := bytes.IndexByte(w.part, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		l := strings.TrimSpace(string(w.part[:i]))
+		if j := strings.LastIndexByte(l, '\r'); j >= 0 {
+			l = strings.TrimSpace(l[j+1:])
+		}
+		w.part = w.part[i+1:]
+		if l != "" {
+			w.log(l)
+		}
+	}
 }
 
 // pauseAutoPlay stops Windows' Shell Hardware Detection service and returns a
@@ -178,9 +208,15 @@ exit
 // AutoPlay is back after a restart.  Failing to stop it is not an error: the
 // stick still works, the prompts just show.
 func pauseAutoPlay(ctx context.Context, logf func(string, ...any)) func() {
+	logf("Pausing AutoPlay")
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	// Stop-Service waits for as long as the service takes; this waits 10 s.
 	out, err := powershell(ctx, `
-if ((Get-Service ShellHWDetection).Status -eq 'Running') {
-  Stop-Service ShellHWDetection -Force -WarningAction SilentlyContinue
+$s = Get-Service ShellHWDetection
+if ($s.Status -eq 'Running') {
+  $s.Stop()
+  $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
   'stopped'
 }`)
 	if err != nil {
@@ -191,6 +227,7 @@ if ((Get-Service ShellHWDetection).Status -eq 'Running') {
 		return func() {}
 	}
 	return func() {
+		logf("Turning AutoPlay back on")
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if _, err := powershell(ctx, "Start-Service ShellHWDetection -WarningAction SilentlyContinue"); err != nil {
