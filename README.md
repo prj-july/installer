@@ -77,7 +77,8 @@ installer/usbtool/   June USB: Windows/Mac app (and Linux CLI) that makes the
 golocal/             Go source for june-local and june-camerad (make oven,
                      make camerad); prebuilt binaries are not committed
 onoven/              on-oven deploy scripts
-                     deploy_onoven.sh, june_bootclear.sh.onoven,
+                     deploy_onoven.sh, read_partitions.py,
+                     june_bootclear.sh.onoven,
                      june_reaper.sh.junelocal, oven-light/ (interior-light
                      bridge APK and smali source), june-dns/ (mDNS helper APK
                      source, built Arch-side)

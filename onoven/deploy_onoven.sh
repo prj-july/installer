@@ -38,6 +38,7 @@
 #   INSTALL_MODE=basic|custom and CA_MODE=project|per-home
 #                  install.sh sets both; they drive install.json and which CA is
 #                  trusted.  If omitted they are inferred from CA_SRC/CA_HASH.
+#   READ_PARTITIONS  partition table reader (default: read_partitions.py here)
 #   JUNE_IDENTITY_GEN / JUNE_ACCOUNTS_TEMPLATE / PYTHON
 #                  identity seed generator, schema template and interpreter
 #                  (defaults: the files shipped in the payload, then python3)
@@ -145,7 +146,7 @@ CA_MODE="${CA_MODE:-}"
 # June Local per-oven identity: a fresh account token plus the Android
 # AccountManager seed that june_reaper installs before Android starts when /data
 # has no June account row.  The generator and schema template ship in the
-# payload; PYTHON is only resolved when an identity actually has to be built.
+# payload.
 JUNE_IDENTITY_GEN="${JUNE_IDENTITY_GEN:-$SRC_DIR/generate_identity.py}"
 JUNE_ACCOUNTS_TEMPLATE="${JUNE_ACCOUNTS_TEMPLATE:-$SRC_DIR/accounts_template.db}"
 PYTHON="${PYTHON:-}"
@@ -157,13 +158,9 @@ IDENTITY_SEED_SOURCE="unavailable"
 ACCOUNT_PRESENT="false"
 identity_token_sha=""
 
-APP_OFF=$((92928 * 512))
-UDA_OFF=$((8039680 * 512))
-SLN_OFF=$((2755328 * 512))
-SAP_OFF=$((2771712 * 512))
-LNX_OFF=$((76544 * 512))
-LNX_SIZE=$((16384 * 512))
-SLN_SIZE=$((16384 * 512))
+READ_PARTITIONS="${READ_PARTITIONS:-$SRC_DIR/read_partitions.py}"
+# Partition positions and sizes in sectors, filled in by locate_partitions.
+declare -A PART_FIRST=() PART_COUNT=()
 
 APP_MNT="/mnt/june_app"
 UDA_MNT="/mnt/june_uda"
@@ -476,6 +473,38 @@ find_python() {
   return 1
 }
 
+# Read the partition positions from the oven's own partition table and check
+# every partition this script writes to.  Ovens have more than one layout, so a
+# position that cannot be verified must stop the install before the first write.
+locate_partitions() {
+  local name first count state layout
+  if ! find_python; then
+    echo "[-] python3 is required to read the oven's partition table." >&2
+    echo "[-] Stopping here; nothing was written to the oven." >&2
+    exit 1
+  fi
+  if ! layout="$("$PYTHON" "$READ_PARTITIONS" "$DEV")"; then
+    echo "[-] Could not verify where this oven keeps its partitions." >&2
+    echo "[-] Stopping here; nothing was written to the oven." >&2
+    echo "[-] Please send this log to Project July so the layout can be checked." >&2
+    exit 1
+  fi
+  while read -r name first count state; do
+    PART_FIRST[$name]="$first"
+    PART_COUNT[$name]="$count"
+    echo "[*] partition $name: sector $first, $count sectors ($state)"
+    if [ "$state" = "repair" ]; then
+      echo "[!] $name has a damaged superblock; e2fsck will repair it from the backup copy"
+    fi
+  done <<< "$layout"
+}
+
+# Attach one partition, and only that partition, to a loop device.
+attach_partition() {
+  losetup -f --show -o "$((PART_FIRST[$1] * 512))" \
+    --sizelimit "$((PART_COUNT[$1] * 512))" "$DEV"
+}
+
 # Write the oven identity record (docs/identity-generation.md §4.3) to
 # $IDENTITY_JSON.  The full token lives here and in /system; install.json only
 # ever gets its hash prefix.
@@ -746,23 +775,29 @@ installer_version="${JUNE_VERSION:-$(cat "$SRC_DIR/VERSION" 2>/dev/null || echo 
 build_id="${JUNE_BUILD_ID:-$(cat "$SRC_DIR/BUILD_ID" 2>/dev/null || echo unknown)}"
 install_ip="${JUNE_OVEN_IP:-}"
 
+# Everything above only reads.  Verify all target partitions before the first write.
+locate_partitions
+
 # --- LNX/boot partition ---
 if [ "$FLASH_BOOT" = "1" ]; then
   boot_size="$(stat -c '%s' "$BOOT_SRC")"
-  if [ "$boot_size" -gt "$LNX_SIZE" ]; then
-    echo "[-] boot image ($boot_size) exceeds LNX partition ($LNX_SIZE)" >&2
-    exit 1
-  fi
-  echo "[*] flashing boot image to LNX (seek=76544)"
-  dd if="$BOOT_SRC" of="$DEV" bs=512 seek=76544 conv=fsync status=none
-  echo "[*] flashing boot image to SLN (seek=2755328)"
-  dd if="$BOOT_SRC" of="$DEV" bs=512 seek=2755328 conv=fsync status=none
+  for part in LNX SLN; do
+    if [ "$boot_size" -gt "$((PART_COUNT[$part] * 512))" ]; then
+      echo "[-] boot image ($boot_size) exceeds $part partition ($((PART_COUNT[$part] * 512)))" >&2
+      echo "[-] Stopping here; nothing was written to the oven." >&2
+      exit 1
+    fi
+  done
+  for part in LNX SLN; do
+    echo "[*] flashing boot image to $part (seek=${PART_FIRST[$part]})"
+    dd if="$BOOT_SRC" of="$DEV" bs=512 seek="${PART_FIRST[$part]}" conv=fsync status=none
+  done
   sync
   echo "[+] boot image flashed to LNX + SLN ($boot_size bytes)"
 fi
 
 # --- APP/system ---
-LOOP_APP="$(losetup -f --show -o "$APP_OFF" "$DEV")"
+LOOP_APP="$(attach_partition APP)"
 mkdir -p "$APP_MNT"
 mount -t ext4 -o rw "$LOOP_APP" "$APP_MNT"
 # Fail before writing to the oven when this basic install cannot install the
@@ -781,7 +816,7 @@ losetup -d "$LOOP_APP"
 LOOP_APP=""
 
 # --- SAP/factory fallback system ---
-LOOP_SAP="$(losetup -f --show -o "$SAP_OFF" "$DEV")"
+LOOP_SAP="$(attach_partition SAP)"
 mkdir -p "$SAP_MNT"
 if ! mount -t ext4 -o rw "$LOOP_SAP" "$SAP_MNT"; then
   echo "[!] SAP rw mount failed; running e2fsck -f then retrying"
@@ -796,7 +831,7 @@ losetup -d "$LOOP_SAP"
 LOOP_SAP=""
 
 # --- UDA/data ---
-LOOP_UDA="$(losetup -f --show -o "$UDA_OFF" "$DEV")"
+LOOP_UDA="$(attach_partition UDA)"
 mkdir -p "$UDA_MNT"
 if ! mount -t ext4 -o rw "$LOOP_UDA" "$UDA_MNT"; then
   echo "[!] /data rw mount failed; running e2fsck -f then retrying"

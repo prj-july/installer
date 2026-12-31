@@ -38,6 +38,7 @@ date -u +%Y%m%dT%H%M%SZ > "$DEST/BUILD_ID"
 printf '%s\n' "${JUNE_VERSION:-0.8}" > "$DEST/VERSION"
 
 cp "$ONOVEN_SRC/deploy_onoven.sh" "$DEST/"
+cp "$ONOVEN_SRC/read_partitions.py" "$DEST/"
 cp "$ONOVEN_SRC/june_bootclear.sh.onoven" "$DEST/"
 cp "$ONOVEN_SRC/june_reaper.sh.junelocal" "$DEST/"
 cp "$ONOVEN_SRC/updater.json" "$DEST/"
