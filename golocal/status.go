@@ -513,8 +513,13 @@ func installStatus(cfg *Config) InstallStatus {
 		in.Mode, in.Date, in.InstallerVersion = doc.Mode, doc.Date, doc.InstallerVersion
 		in.BuildID, in.Persistence, in.CAmode = doc.BuildID, doc.Persistence, doc.CAmode
 		in.Hostname, in.InstallIP = doc.Hostname, doc.InstallIP
+		updated := cfg.Updater.ExpectedComponents()
 		for i := range in.Components {
-			if exp := doc.Components[in.Components[i].Name]; exp != "" {
+			exp := updated[in.Components[i].Name] // a wireless update is newer than the installer
+			if exp == "" {
+				exp = doc.Components[in.Components[i].Name]
+			}
+			if exp != "" {
 				in.Components[i].Expected = exp
 				if in.Components[i].Actual != "" {
 					in.Components[i].OK = in.Components[i].OK && in.Components[i].Actual == exp

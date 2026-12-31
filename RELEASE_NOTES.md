@@ -28,8 +28,14 @@ versions can't reach the server, so it can't fetch its own fix.
 - **`/local` has a new look** that matches the installer.
 - **Report a problem** shows exactly what it sends, and can prepare an email
   instead.
-- **Updates** can go back to the previous app, or install from a file on ovens
-  without internet. The installer shows the update password as a QR code.
+- **Everything updates over Wi-Fi.** June Local, the camera helper, the cooking
+  app, recipes and the other patched apps no longer need the USB stick. Only the
+  parts that changed are downloaded.
+- **A bad update undoes itself.** The oven keeps the version from before. If the
+  new one doesn't work, the old one comes back, at the latest after turning the
+  oven off and on twice. You can also go back yourself in Updates.
+- **Install from a file** for ovens without internet. The installer shows the
+  update password as a QR code.
 - **A Project July tile** on the oven's home screen opens Updates. It also shows
   the installed version and turns phone access to `/local` on or off.
 - The installer waits the full 60 seconds for the oven's storage, and names a

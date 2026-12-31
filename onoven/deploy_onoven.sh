@@ -241,6 +241,10 @@ install_system_files() {
   install -m 0755 "$JUNE_REAPER_SRC" "$mnt/bin/june_reaper.sh"
   mkdir -p "$mnt/etc/june"
   install -m 0644 "$UPDATER_CONFIG_SRC" "$mnt/etc/june/updater.json"
+  # This install replaces whatever wireless updates put here, so their records
+  # and the copies that undo them no longer apply.
+  rm -rf "${mnt:?}/etc/june/update"
+  rm -f "${mnt:?}/etc/june/chef_update.json"
   echo "[+] signed update repository config installed on $mnt/etc/june/updater.json"
 
   # Record the chosen hostname. The optional JuneDns helper app advertises
@@ -855,6 +859,10 @@ if ! mount -t ext4 -o rw "$LOOP_UDA" "$UDA_MNT"; then
   mount -t ext4 -o rw "$LOOP_UDA" "$UDA_MNT"
 fi
 
+rm -rf "${UDA_MNT:?}/june/updates/transactions" "${UDA_MNT:?}/june/upstream-content.previous"
+rm -f "${UDA_MNT:?}/june/updates/ready" "${UDA_MNT:?}/june/updates/applied.json" \
+  "${UDA_MNT:?}/june/updates/confirmed" "${UDA_MNT:?}/june/updates/restore-request.json" \
+  "${UDA_MNT:?}/june/updates/chef_rollback.apk"
 mkdir -p "$UDA_MNT/june/media" "$UDA_MNT/june/logs" "$UDA_MNT/june/updates/transactions"
 chmod 0755 "$UDA_MNT/june" "$UDA_MNT/june/media" "$UDA_MNT/june/logs" \
   "$UDA_MNT/june/updates" "$UDA_MNT/june/updates/transactions"

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -32,7 +31,9 @@ const (
 	updateDownloadTimeout   = 15 * time.Minute
 	updateManifestTimeout   = 20 * time.Second
 	updateStageFreeOverhead = 32 << 20
-	updateTransactionPrefix = "txn-"
+	// /system also holds the encrypted apps; june_reaper.sh writes there at boot.
+	updateSystemFreeOverhead = 16 << 20
+	updateTransactionPrefix  = "txn-"
 )
 
 type updaterConfigFile struct {
@@ -62,6 +63,10 @@ type updateRecord struct {
 	AppliedAt       string `json:"applied_at,omitempty"`
 	ManifestSHA256  string `json:"manifest_sha256,omitempty"`
 	SignatureSHA256 string `json:"signature_sha256,omitempty"`
+	// Files are the parts this release replaces here; Components are the hashes
+	// of everything wireless releases have put on this oven so far.
+	Files      []recordFile      `json:"files,omitempty"`
+	Components map[string]string `json:"components,omitempty"`
 }
 
 type UpdateRelease struct {
@@ -76,6 +81,15 @@ type UpdateRelease struct {
 	ArtifactSHA256 string `json:"artifact_sha256"`
 	AppID          string `json:"app_id,omitempty"`
 	VersionCode    int64  `json:"version_code,omitempty"`
+	// Parts lists what this oven would download; artifact_size is their total.
+	Parts        []UpdatePart `json:"parts,omitempty"`
+	FailedBefore string       `json:"failed_before,omitempty"`
+}
+
+type UpdatePart struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 type UpdatePending struct {
@@ -101,6 +115,8 @@ type UpdateStatus struct {
 	LastCheckedAt   string         `json:"last_checked_at,omitempty"`
 	LastError       string         `json:"last_error,omitempty"`
 	Restore         *UpdateRestore `json:"restore,omitempty"`
+	Trial           *UpdateTrial   `json:"trial,omitempty"`
+	Failed          *UpdateFailed  `json:"failed,omitempty"`
 }
 
 type updaterOptions struct {
@@ -108,7 +124,7 @@ type updaterOptions struct {
 	DataDir        string
 	TokenFile      string
 	PersistentFile string
-	BackupFile     string
+	SystemRoot     string // prefix for /system and /data/june/upstream-content; "" on the oven
 	AppVersion     string
 	AllowInsecure  bool
 	SkipPlatform   bool
@@ -131,7 +147,11 @@ type Updater struct {
 	readyFile       string
 	appliedFile     string
 	persistentFile  string
-	backupFile      string
+	restoreFile     string // asks june_reaper.sh to put the previous version back
+	confirmedFile   string // tells june_reaper.sh that the release on trial works
+	systemRoot      string
+	stateDir        string // /system/etc/june/update, written only by june_reaper.sh
+	hashes          map[string]hashedFile
 	tokenFile       string
 	token           string
 	appVersion      string
@@ -176,10 +196,6 @@ func newUpdater(opts updaterOptions) (*Updater, error) {
 	if opts.TokenFile == "" {
 		opts.TokenFile = filepath.Join(opts.DataDir, "control-token")
 	}
-	if opts.BackupFile == "" {
-		// june_reaper.sh keeps the Chef APK it replaced here (/data/june/chef_stock_backup.apk).
-		opts.BackupFile = filepath.Join(filepath.Dir(opts.DataDir), "chef_stock_backup.apk")
-	}
 	if opts.PersistentFile == "" {
 		opts.PersistentFile = "/system/etc/june/chef_update.json"
 	}
@@ -189,7 +205,11 @@ func newUpdater(opts updaterOptions) (*Updater, error) {
 		readyFile:       filepath.Join(opts.DataDir, "ready"),
 		appliedFile:     filepath.Join(opts.DataDir, "applied.json"),
 		persistentFile:  opts.PersistentFile,
-		backupFile:      opts.BackupFile,
+		restoreFile:     filepath.Join(opts.DataDir, "restore-request.json"),
+		confirmedFile:   filepath.Join(opts.DataDir, "confirmed"),
+		systemRoot:      opts.SystemRoot,
+		stateDir:        opts.SystemRoot + "/system/etc/june/update",
+		hashes:          map[string]hashedFile{},
 		tokenFile:       opts.TokenFile,
 		appVersion:      opts.AppVersion,
 		allowHTTP:       opts.AllowInsecure,
@@ -279,9 +299,7 @@ func newUpdater(opts updaterOptions) (*Updater, error) {
 			},
 		}
 	}
-	if err := u.loadRecords(); err != nil {
-		return u, err
-	}
+	u.loadRecords()
 	u.status.Enabled = true
 	switch {
 	case u.pending != nil:
@@ -297,27 +315,31 @@ func newUpdater(opts updaterOptions) (*Updater, error) {
 	return u, nil
 }
 
-func (u *Updater) loadRecords() error {
-	var applied, persistent *updateRecord
-	if err := readJSONFile(u.appliedFile, &applied); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read applied update: %w", err)
+// loadRecords must never leave the updater disabled: an oven that cannot
+// update itself has to be opened. A record damaged by a power cut counts as
+// missing, and the installer's min_sequence still blocks older releases.
+func (u *Updater) loadRecords() {
+	read := func(path string) *updateRecord {
+		var r *updateRecord
+		if err := readJSONFile(path, &r); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				logLine("[update] ignoring damaged record %s: %v", path, err)
+			}
+			return nil
+		}
+		return r
 	}
-	if err := readJSONFile(u.persistentFile, &persistent); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read persistent applied update: %w", err)
-	}
-	if applied != nil && persistent != nil && applied.Sequence == persistent.Sequence &&
-		(applied.Release != persistent.Release || applied.ArtifactSHA256 != persistent.ArtifactSHA256) {
-		return errors.New("applied and persistent update records disagree at the same sequence")
-	}
-	installed := applied
-	installedPath := u.appliedFile
-	if persistent != nil && (installed == nil || persistent.Sequence > installed.Sequence) {
-		installed = persistent
-		installedPath = u.persistentFile
+	installed, installedPath := read(u.appliedFile), u.appliedFile
+	if persistent := read(u.persistentFile); persistent != nil && (installed == nil || persistent.Sequence > installed.Sequence) {
+		installed, installedPath = persistent, u.persistentFile
 	}
 	pending, err := u.loadPendingTransaction()
 	if err != nil {
-		return err
+		logLine("[update] ignoring the staged update: %v", err)
+		pending = nil
+	}
+	if request := read(u.restoreFile); request != nil {
+		pending = request
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -335,7 +357,6 @@ func (u *Updater) loadRecords() error {
 	if pending != nil {
 		u.status.Pending = pendingUpdate(pending)
 	}
-	return nil
 }
 
 func (u *Updater) loadPendingTransaction() (*updateRecord, error) {
@@ -369,23 +390,23 @@ func (u *Updater) loadPendingTransaction() (*updateRecord, error) {
 	if err := readJSONFile(filepath.Join(dir, "pending.json"), &pending); err != nil {
 		return nil, fmt.Errorf("read committed update record: %w", err)
 	}
-	hashFile, err := os.ReadFile(filepath.Join(dir, "pending.sha256"))
-	if err != nil {
-		return nil, fmt.Errorf("read committed update hash: %w", err)
+	if len(pending.Files) == 0 {
+		return nil, errors.New("committed update record lists no files")
 	}
-	fields := strings.Fields(string(hashFile))
-	if len(fields) < 1 || len(fields[0]) != sha256.Size*2 || fields[0] != pending.ArtifactSHA256 {
-		return nil, errors.New("committed update hash marker does not match its record")
+	for _, f := range pending.Files {
+		c, ok := componentByID(f.ID)
+		if !ok || c.File != f.File {
+			return nil, fmt.Errorf("committed update has an unexpected file %q", f.File)
+		}
+		st, err := os.Lstat(filepath.Join(dir, f.File))
+		if err != nil {
+			return nil, fmt.Errorf("committed update artifact: %w", err)
+		}
+		if f.ID != "recipes" && (!st.Mode().IsRegular() || st.Size() != f.Size) {
+			return nil, errors.New("committed update artifact is missing, unsafe, or the wrong size")
+		}
 	}
-	stage := filepath.Join(dir, "chef_cookmodes.apk")
-	stageStat, err := os.Lstat(stage)
-	if err != nil {
-		return nil, fmt.Errorf("committed update artifact: %w", err)
-	}
-	if stageStat.Mode()&os.ModeSymlink != 0 || !stageStat.Mode().IsRegular() || stageStat.Size() != pending.ArtifactSize {
-		return nil, errors.New("committed update artifact is missing, unsafe, or the wrong size")
-	}
-	pending.ArtifactFile = stage
+	pending.ArtifactFile = filepath.Join(dir, pending.Files[0].File)
 	return &pending, nil
 }
 
@@ -431,7 +452,7 @@ func (u *Updater) Status() UpdateStatus {
 		st.Pending = &pending
 	}
 	if st.Enabled {
-		st.Restore = u.restoreOffer()
+		st.Restore, st.Trial, st.Failed = u.restoreOffer(), u.trial(), u.failed()
 	}
 	return st
 }
@@ -448,11 +469,12 @@ func (u *Updater) Check(ctx context.Context) (UpdateStatus, error) {
 		u.setError(err)
 		return u.Status(), err
 	}
-	if manifest.Sequence <= u.currentSequence() {
+	needed, ok := u.offered(manifest)
+	if !ok {
 		u.markUpToDate()
 		return u.Status(), nil
 	}
-	u.markAvailable(manifest, u.now().UTC())
+	u.markAvailable(manifest, needed, u.now().UTC())
 	return u.Status(), nil
 }
 
@@ -468,82 +490,135 @@ func (u *Updater) Stage(ctx context.Context) (UpdateStatus, error) {
 		u.setError(err)
 		return u.Status(), err
 	}
-	if manifest.Sequence <= u.currentSequence() {
+	needed, ok := u.offered(manifest)
+	if !ok {
 		u.markUpToDate()
 		return u.Status(), nil
 	}
-	artifact := manifest.Artifacts[0]
+	ctx, cancel := context.WithTimeout(ctx, updateDownloadTimeout)
+	defer cancel()
+	err = u.stageRelease(manifest, manifestRaw, signatureRaw, needed, func(a updatelib.Artifact) (io.ReadCloser, error) {
+		return u.openDownload(ctx, a)
+	})
+	if err != nil {
+		u.setError(err)
+		return u.Status(), err
+	}
+	return u.Status(), nil
+}
+
+// stageRelease turns a verified manifest into the pending boot-time update.
+// open returns the bytes of one artifact, from the network or a bundle.
+// Callers hold opMu.
+func (u *Updater) stageRelease(m updatelib.Manifest, manifestRaw, signatureRaw []byte, needed []updatelib.Artifact, open func(updatelib.Artifact) (io.ReadCloser, error)) error {
+	if t := u.trial(); t != nil && t.State == trialChecking {
+		return errors.New("the oven is still checking the last update; try again in a few minutes")
+	}
+	manifestHash := sha256.Sum256(manifestRaw)
+	signatureHash := sha256.Sum256(signatureRaw)
+	record := &updateRecord{
+		Release: m.Release, Channel: m.Channel, Sequence: m.Sequence,
+		PublishedAt: m.PublishedAt, Notes: m.Notes, ArtifactID: joinIDs(needed),
+		ManifestSHA256: hex.EncodeToString(manifestHash[:]), SignatureSHA256: hex.EncodeToString(signatureHash[:]),
+		Components: map[string]string{},
+	}
 	u.mu.RLock()
 	pending := u.pending
+	if u.applied != nil {
+		for id, sum := range u.applied.Components {
+			record.Components[id] = sum
+		}
+	}
 	u.mu.RUnlock()
-	// Read the staged file again before trusting it.  The boot script refuses a
-	// damaged one, so without this the update would stay "staged" forever.
-	if pending != nil && pending.Sequence == manifest.Sequence && pending.ArtifactSHA256 == artifact.SHA256 &&
-		fileHasSHA256(pending.ArtifactFile, artifact.SHA256) {
+	for _, a := range m.Artifacts {
+		if c, _ := componentByID(a.ID); !c.Optional || u.installedSHA(c) != "" {
+			record.Components[a.ID] = a.SHA256
+		}
+	}
+	if len(needed) == 0 {
+		// The oven has every part already, so there is nothing to restart for.
+		return u.recordInstalled(record)
+	}
+	if pending != nil && pending.Sequence == m.Sequence && pending.ManifestSHA256 == record.ManifestSHA256 &&
+		sameFiles(pending.Files, needed) && u.recordIntact(pending) {
 		u.mu.Lock()
 		u.status.Pending = pendingUpdate(pending)
 		u.status.State = "staged"
 		u.status.LastError = ""
 		u.status.LastCheckedAt = u.now().UTC().Format(time.RFC3339)
 		u.mu.Unlock()
-		return u.Status(), nil
+		return nil
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, updateDownloadTimeout)
-	defer cancel()
-	downloadURL, err := updatelib.ResolveArtifactURL(u.manifestURL, artifact)
-	if err != nil {
-		u.setError(err)
-		return u.Status(), err
-	}
-	if err := validateRemoteURL(downloadURL.String(), u.allowHTTP); err != nil {
-		u.setError(err)
-		return u.Status(), err
-	}
-	manifestHash := sha256.Sum256(manifestRaw)
-	signatureHash := sha256.Sum256(signatureRaw)
-	record := &updateRecord{
-		Release: manifest.Release, Channel: manifest.Channel, Sequence: manifest.Sequence,
-		PublishedAt: manifest.PublishedAt, Notes: manifest.Notes,
-		ArtifactID:     artifact.ID,
-		ArtifactSize:   artifact.Size,
-		ArtifactSHA256: artifact.SHA256, AppID: artifact.AppID, VersionCode: artifact.VersionCode,
-		ManifestSHA256: hex.EncodeToString(manifestHash[:]), SignatureSHA256: hex.EncodeToString(signatureHash[:]),
-	}
-	err = u.commitTransaction(record, pending, func(txnDir string) error {
-		_, err := u.downloadArtifact(ctx, downloadURL, artifact, txnDir)
+	if err := u.checkSpace(needed); err != nil {
 		return err
+	}
+	err := u.commitTransaction(record, pending, func(txnDir string) error {
+		for _, a := range needed {
+			r, err := open(a)
+			if err != nil {
+				return fmt.Errorf("%s: %w", a.ID, err)
+			}
+			file, err := u.stageArtifact(r, a, txnDir)
+			r.Close()
+			if err != nil {
+				return fmt.Errorf("%s: %w", a.ID, err)
+			}
+			record.Files = append(record.Files, file)
+			record.ArtifactSize += a.Size
+		}
+		if len(needed) == 1 {
+			record.ArtifactSHA256, record.AppID, record.VersionCode = needed[0].SHA256, needed[0].AppID, needed[0].VersionCode
+		}
+		return nil
 	})
 	if err != nil {
-		u.setError(err)
-		return u.Status(), err
-	}
-	u.mu.Lock()
-	u.status.Available = releaseFromManifest(manifest, artifact, u.now().UTC())
-	u.mu.Unlock()
-	return u.Status(), nil
-}
-
-func fileHasSHA256(path, want string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, f); err != nil {
-		return false
-	}
-	return hex.EncodeToString(hash.Sum(nil)) == want
-}
-
-// commitTransaction stages one Chef APK as a boot-time update. fill writes the verified APK
-// as chef_cookmodes.apk into the new transaction directory; the record, hash marker and
-// ready marker follow it in the order june_reaper.sh relies on. Callers hold opMu.
-func (u *Updater) commitTransaction(record *updateRecord, previous *updateRecord, fill func(txnDir string) error) error {
-	if err := ensureUpdateFreeSpace(u.transactionsDir, record.ArtifactSize); err != nil {
 		return err
 	}
+	now := u.now().UTC()
+	available := u.releaseFromManifest(m, needed, now)
+	u.mu.Lock()
+	u.status.Available = available
+	u.mu.Unlock()
+	return nil
+}
+
+func sameFiles(files []recordFile, needed []updatelib.Artifact) bool {
+	if len(files) != len(needed) {
+		return false
+	}
+	for i, a := range needed {
+		if files[i].ID != a.ID || files[i].SHA256 != a.SHA256 {
+			return false
+		}
+	}
+	return true
+}
+
+func joinIDs(artifacts []updatelib.Artifact) string {
+	ids := make([]string, len(artifacts))
+	for i, a := range artifacts {
+		ids[i] = a.ID
+	}
+	return strings.Join(ids, "+")
+}
+
+func (u *Updater) recordInstalled(record *updateRecord) error {
+	record.AppliedAt = u.now().UTC().Format(time.RFC3339)
+	if err := writeJSONAtomic(u.appliedFile, record, 0o644); err != nil {
+		return fmt.Errorf("write applied update record: %w", err)
+	}
+	u.mu.Lock()
+	u.applied = record
+	u.status.CurrentRelease, u.status.CurrentSequence, u.status.AppliedAt = record.Release, record.Sequence, record.AppliedAt
+	u.mu.Unlock()
+	u.markUpToDate()
+	return nil
+}
+
+// commitTransaction stages a boot-time update. fill writes the verified files into the new
+// transaction directory and adds them to the record; the record, the hash list and the ready
+// marker follow in the order june_reaper.sh relies on. Callers hold opMu.
+func (u *Updater) commitTransaction(record *updateRecord, previous *updateRecord, fill func(txnDir string) error) error {
 	txnName, txnDir, err := u.createUpdateTransaction()
 	if err != nil {
 		return err
@@ -557,14 +632,17 @@ func (u *Updater) commitTransaction(record *updateRecord, previous *updateRecord
 	if err := fill(txnDir); err != nil {
 		return err
 	}
-	record.ArtifactFile = filepath.Join(u.transactionsDir, txnName, "chef_cookmodes.apk")
+	record.ArtifactFile = filepath.Join(u.transactionsDir, txnName, record.Files[0].File)
 	record.StagedAt = u.now().UTC().Format(time.RFC3339)
 	if err := writeJSONAtomic(filepath.Join(txnDir, "pending.json"), record, 0o644); err != nil {
 		return fmt.Errorf("write pending update record: %w", err)
 	}
-	hashLine := record.ArtifactSHA256 + "  chef_cookmodes.apk\n"
-	if err := writeTextAtomic(filepath.Join(txnDir, "pending.sha256"), hashLine, 0o644); err != nil {
-		return fmt.Errorf("write pending hash marker: %w", err)
+	var hashes strings.Builder
+	for _, f := range record.Files {
+		fmt.Fprintf(&hashes, "%s  %s\n", f.SHA256, f.File)
+	}
+	if err := writeTextAtomic(filepath.Join(txnDir, "pending.sha256"), hashes.String(), 0o644); err != nil {
+		return fmt.Errorf("write pending hash list: %w", err)
 	}
 	if err := syncDir(txnDir); err != nil {
 		return fmt.Errorf("sync update transaction: %w", err)
@@ -581,9 +659,13 @@ func (u *Updater) commitTransaction(record *updateRecord, previous *updateRecord
 	if err := writeTextAtomic(u.readyFile, txnName+"\n", 0o644); err != nil {
 		return fmt.Errorf("publish update commit marker: %w", err)
 	}
-	if previous != nil {
-		u.removePreviousTransaction(previous)
-	}
+	_ = os.Remove(u.restoreFile) // the newest choice wins
+	u.removePreviousTransaction(previous)
+	u.setPending(record)
+	return nil
+}
+
+func (u *Updater) setPending(record *updateRecord) {
 	u.mu.Lock()
 	u.pending = record
 	u.status.Pending = pendingUpdate(record)
@@ -591,7 +673,6 @@ func (u *Updater) commitTransaction(record *updateRecord, previous *updateRecord
 	u.status.LastCheckedAt = u.now().UTC().Format(time.RFC3339)
 	u.status.LastError = ""
 	u.mu.Unlock()
-	return nil
 }
 
 func (u *Updater) createUpdateTransaction() (string, string, error) {
@@ -684,34 +765,39 @@ func (u *Updater) fetchLimited(ctx context.Context, rawURL string, max int64) ([
 	return body, nil
 }
 
-func (u *Updater) downloadArtifact(ctx context.Context, uurl *url.URL, artifact updatelib.Artifact, destDir string) (string, error) {
-	if artifact.ID != "chef" || artifact.Type != "apk" {
-		return "", errors.New("unsupported artifact")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uurl.String(), nil)
+func (u *Updater) openDownload(ctx context.Context, artifact updatelib.Artifact) (io.ReadCloser, error) {
+	downloadURL, err := updatelib.ResolveArtifactURL(u.manifestURL, artifact)
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	if err := validateRemoteURL(downloadURL.String(), u.allowHTTP); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.android.package-archive, application/octet-stream")
 	req.Header.Set("User-Agent", "june-local-updater/"+u.appVersion)
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download HTTP %d", resp.StatusCode)
+		resp.Body.Close()
+		return nil, fmt.Errorf("download HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > artifact.Size {
-		return "", fmt.Errorf("artifact Content-Length %d exceeds signed size %d", resp.ContentLength, artifact.Size)
+		resp.Body.Close()
+		return nil, fmt.Errorf("artifact Content-Length %d exceeds signed size %d", resp.ContentLength, artifact.Size)
 	}
-	return writeVerifiedArtifact(resp.Body, artifact, destDir)
+	return resp.Body, nil
 }
 
-// writeVerifiedArtifact copies a Chef APK into destDir/chef_cookmodes.apk, keeping it only
-// if it is exactly the signed size and SHA-256 and opens as an APK.
-func writeVerifiedArtifact(r io.Reader, artifact updatelib.Artifact, destDir string) (string, error) {
-	tmp, err := os.CreateTemp(destDir, ".chef-*.part")
+// writeVerifiedArtifact copies an artifact into destDir/name, keeping it only if it is
+// exactly the signed size and SHA-256 and is the kind of file its type says.
+func writeVerifiedArtifact(r io.Reader, artifact updatelib.Artifact, destDir, name string) (string, error) {
+	tmp, err := os.CreateTemp(destDir, ".artifact-*.part")
 	if err != nil {
 		return "", err
 	}
@@ -745,10 +831,10 @@ func writeVerifiedArtifact(r io.Reader, artifact updatelib.Artifact, destDir str
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
-	if err := validateAPK(tmpName); err != nil {
+	if err := updatelib.ValidateFile(artifact.Type, tmpName); err != nil {
 		return "", err
 	}
-	stagePath := filepath.Join(destDir, "chef_cookmodes.apk")
+	stagePath := filepath.Join(destDir, name)
 	if err := os.Rename(tmpName, stagePath); err != nil {
 		return "", err
 	}
@@ -757,40 +843,6 @@ func writeVerifiedArtifact(r io.Reader, artifact updatelib.Artifact, destDir str
 		return "", err
 	}
 	return stagePath, nil
-}
-
-func validateAPK(path string) error {
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return fmt.Errorf("downloaded artifact is not a ZIP/APK: %w", err)
-	}
-	defer zr.Close()
-	haveManifest, haveDex := false, false
-	for _, f := range zr.File {
-		switch f.Name {
-		case "AndroidManifest.xml":
-			haveManifest = true
-		case "classes.dex":
-			haveDex = true
-		}
-		if haveManifest && haveDex {
-			return nil
-		}
-	}
-	return errors.New("downloaded APK is missing AndroidManifest.xml or classes.dex")
-}
-
-func ensureUpdateFreeSpace(dir string, artifactSize int64) error {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dir, &st); err != nil {
-		return fmt.Errorf("check update free space: %w", err)
-	}
-	need := uint64(artifactSize)*2 + updateStageFreeOverhead
-	available := st.Bavail * uint64(st.Bsize)
-	if available < need {
-		return fmt.Errorf("not enough free space for update: need %d MiB, have %d MiB", need>>20, available>>20)
-	}
-	return nil
 }
 
 func validateRemoteURL(raw string, allowHTTP bool) error {
@@ -832,13 +884,12 @@ func loadOrCreateUpdateToken(path, override string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read update control token: %w", err)
 		}
-		token := strings.TrimSpace(string(b))
-		if !validUpdateToken(token) {
-			return "", fmt.Errorf("update control token file %s is invalid", path)
+		if token := strings.TrimSpace(string(b)); validUpdateToken(token) {
+			return token, nil
 		}
-		return token, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+		// A power cut can leave it empty. The oven screen's code still signs in.
+		logLine("[update] %s is damaged; making a new update password", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read update control token: %w", err)
 	}
 	raw := make([]byte, updateTokenBytes)
@@ -955,23 +1006,33 @@ func (u *Updater) markUpToDate() {
 	u.mu.Unlock()
 }
 
-func (u *Updater) markAvailable(m updatelib.Manifest, now time.Time) {
-	artifact := m.Artifacts[0]
+func (u *Updater) markAvailable(m updatelib.Manifest, needed []updatelib.Artifact, now time.Time) {
+	available := u.releaseFromManifest(m, needed, now)
 	u.mu.Lock()
-	u.status.Available = releaseFromManifest(m, artifact, now)
+	u.status.Available = available
 	u.status.State = "update-available"
 	u.status.LastError = ""
 	u.status.LastCheckedAt = now.UTC().Format(time.RFC3339)
 	u.mu.Unlock()
 }
 
-func releaseFromManifest(m updatelib.Manifest, a updatelib.Artifact, now time.Time) *UpdateRelease {
-	return &UpdateRelease{
+func (u *Updater) releaseFromManifest(m updatelib.Manifest, needed []updatelib.Artifact, now time.Time) *UpdateRelease {
+	r := &UpdateRelease{
 		Release: m.Release, Channel: m.Channel, Sequence: m.Sequence,
-		PublishedAt: m.PublishedAt, ExpiresAt: m.ExpiresAt, Notes: m.Notes,
-		ArtifactID: a.ID, ArtifactSize: a.Size, ArtifactSHA256: a.SHA256,
-		AppID: a.AppID, VersionCode: a.VersionCode,
+		PublishedAt: m.PublishedAt, ExpiresAt: m.ExpiresAt, Notes: m.Notes, ArtifactID: joinIDs(needed),
 	}
+	for _, a := range needed {
+		c, _ := componentByID(a.ID)
+		r.Parts = append(r.Parts, UpdatePart{ID: a.ID, Name: c.Name, Size: a.Size})
+		r.ArtifactSize += a.Size
+	}
+	if len(needed) == 1 {
+		r.ArtifactSHA256, r.AppID, r.VersionCode = needed[0].SHA256, needed[0].AppID, needed[0].VersionCode
+	}
+	if f := u.failed(); f != nil && f.Release == m.Release {
+		r.FailedBefore = f.At
+	}
+	return r
 }
 
 func sameRequestOrigin(r *http.Request) bool {

@@ -1,13 +1,26 @@
 # June Local wireless updates
 
-June Local can pull a signed Chef APK update over outbound HTTPS. This does not
-require inbound ADB, port forwarding, a shared private key, or a custom cloud.
-The oven verifies the release manifest before downloading anything, then verifies
-the APK size and SHA-256 before staging it under `/data`.
+June Local can pull a signed update over outbound HTTPS. This does not require
+inbound ADB, port forwarding, a shared private key, or a custom cloud. The oven
+verifies the release manifest before downloading anything, then verifies the
+size and SHA-256 of every file before staging it under `/data`.
 
-This first release deliberately supports app/content updates only. Bootloader,
-boot image, system image, kernel and full-firmware updates need partition-aware
-power-loss recovery and a separate approval path.
+A release can replace any of these, alone or together:
+
+| id | what | where |
+| --- | --- | --- |
+| `june-local` | June Local itself, with `/local` and the updater | `/system/xbin/june-local` |
+| `june-camerad` | the camera helper | `/system/xbin/june-camerad` |
+| `chef` | the cooking app | `/system/priv-app/Chef` |
+| `recipes` | presets and recipes, a folder or a ZIP with `catalog.json` at the top | `/data/june/upstream-content` |
+| `jcm`, `remotes`, `mediacapturer` | the patched June apps, only on ovens that have them | `/system/etc/june/*_nopin.apk` |
+| `june-dns`, `june-light` | the `.local` name helper and the light helper, only on ovens that have them | `/system/app` |
+
+An oven downloads only the parts that differ from what it has.
+
+These still need the USB stick: the boot image, the system image, the kernel,
+`june_reaper.sh` (it installs updates and undoes bad ones, so it must not
+change underneath them), the certificates and the signing key.
 
 ## Security model
 
@@ -18,11 +31,13 @@ power-loss recovery and a separate approval path.
   system slots, preventing replay below that release after a factory reset.
 - The manifest names a monotonic release sequence, channel, target, artifact
   size, SHA-256, Android package and version code.
-- The updater accepts only `june-oven-android5` and the `chef` artifact.
+- The updater accepts only `june-oven-android5` and the parts listed above. Each
+  part has to be the kind of file it should be: an APK, a static 32-bit ARM
+  program, or a recipes ZIP.
 - Artifact paths are relative and cannot escape the signed repository path.
-- Downloads are written to a temporary file, fsynced, hash-checked, ZIP-checked,
+- Downloads are written to a temporary file, fsynced, hash-checked, type-checked,
   and written into an isolated `/data/june/updates/transactions/txn-*` directory.
-- The APK, metadata and SHA-256 marker are fsynced inside that directory before
+- The files, metadata and SHA-256 list are fsynced inside that directory before
   one atomic `/data/june/updates/ready` marker commits the transaction.
 - Update check/stage requests require HTTPS and a random per-install control
   token. The token and common credential headers are redacted from request logs.
@@ -89,6 +104,18 @@ golocal/bin/june-update-publisher publish \
   -notes-file dist/notes-2026.10.24.txt \
   -artifact chef=Chef_cookmodes_foodack_signed.apk
 ```
+
+Repeat `-artifact` for more parts. `-artifact` takes the ids from the table at
+the top, and a folder for `recipes`:
+
+```sh
+  -artifact june-local=golocal/bin/june-local-linux-armv7 \
+  -artifact june-camerad=golocal/bin/june-camerad-linux-armv7 \
+  -artifact recipes=capture/upstream-content
+```
+
+Ovens below 0.9.2 can't read a release with anything but `chef`. They can't
+reach the server either, so they need the USB stick first.
 
 The resulting layout is:
 
@@ -184,22 +211,20 @@ from **Updates → Install from a file**:
 golocal/bin/june-update-publisher bundle -repo dist/oven-updates-0.9.2/stable -out june-chef-2026.10.26.zip
 ```
 
-The bundle is `manifest.json`, `manifest.sig` and the artifact the manifest
+The bundle is `manifest.json`, `manifest.sig` and the artifacts the manifest
 names, optionally inside one folder. The oven checks it exactly like a
-download (signature, channel, target, expiry, size, SHA-256, APK structure,
-and a sequence newer than the installed one) and stages it through the same
+download (signature, channel, target, expiry, size, SHA-256, file type, and
+a sequence newer than the installed one) and stages it through the same
 transaction. `POST /local/update/upload` takes the ZIP as the request body.
 
-### Go back to the previous app
+### Go back to the previous version
 
-After a wireless update has been applied, the boot applier's backup
-(`/data/june/chef_stock_backup.apk`) is the Chef APK that update replaced.
-**Updates → Go back to the previous app** (`POST /local/update/restore`, same
-HTTPS and password checks) stages that backup as a normal transaction. The
-restore record keeps the current release sequence, so going back never
-re-opens older signed releases: the next update must be newer than the one
-that was undone. Right after a restore the backup holds the undone update, so
-the page does not offer another restore.
+The boot applier keeps everything the last update replaced. **Updates → Go back
+to the previous version** (`POST /local/update/restore`, same HTTPS and password
+checks) asks for it to be put back at the next start. The restore record keeps
+the current release sequence, so going back never re-opens older signed
+releases: the next update must be newer than the one that was undone. The kept
+copies are used up by a restore, so the page does not offer another one.
 
 The command-line client is an alternative:
 
@@ -225,19 +250,39 @@ For scripted staging, add `-yes`. `JUNE_UPDATE_TOKEN_FILE` and
 
 ## Boot apply and rollback
 
-Before Android starts, the patched `june_reaper.sh` finds the updater transaction,
-validates its SHA-256 marker, and mounts the encrypted collector read-write. It:
+`june_reaper.sh` installs a staged release before Android starts:
 
-1. backs up the live Chef APK to `/data/june/chef_stock_backup.apk`;
-2. copies and compares the staged APK;
-3. restores the backup if the copy or comparison fails;
-4. verifies the previous live APK was backed up byte-for-byte before replacing it;
-5. promotes the verified APK to `/system/etc/june/chef_cookmodes.apk` in the
-   active system slot;
-6. records release metadata in `/data/june/updates/applied.json` and
-   `/system/etc/june/chef_update.json`, so downgrade protection survives a
-   `/data` reset;
-7. atomically clears the ready marker before removing the committed transaction.
+1. it checks every file against the SHA-256 list, and refuses the whole release
+   when one is damaged;
+2. it copies what it is about to replace to `/system/etc/june/update/previous`
+   (Chef goes to `/data/june/chef_stock_backup.apk`, recipes are moved to
+   `/data/june/upstream-content.previous`);
+3. it writes `/system/etc/june/update/trial`, which counts the starts with the
+   new version;
+4. it replaces the files one by one with an atomic rename, then Chef once the
+   encrypted collector is mounted;
+5. it records the release in `/data/june/updates/applied.json` and
+   `/system/etc/june/chef_update.json`, and clears the ready marker.
+
+A power cut at any point is picked up at the next start.
+
+The new version is then on trial. June Local writes
+`/data/june/updates/confirmed` once all of this has been true for three minutes:
+its own page answers over TLS, the updater is on, and Chef (and the camera
+helper, when it was replaced) isn't restarting over and over. If that doesn't
+happen, the oven undoes the release by itself:
+
+- **June Local doesn't come up, but Android does:** about eight minutes after
+  Android is up, the old June Local and camera helper are put back without a
+  restart. The next start puts the rest back.
+- **Android doesn't come up:** the third start puts everything back. For the
+  owner that means turning the oven off and on twice.
+
+`/local` and the oven's Project July tile then name the release that failed.
+It can be tried again. No other update is accepted while one is on trial.
+
+Not detected: an app that runs but misbehaves. **Go back to the previous
+version** is for that.
 
 Logs are written to:
 
@@ -246,13 +291,12 @@ Logs are written to:
 /data/june/logs/updater.log
 ```
 
-If the update download is interrupted, no ready marker is written. If boot apply
-fails, the stock APK is retained or restored and the committed transaction stays
-in place for inspection or retry. Corrupt release metadata disables the updater
-instead of silently resetting downgrade protection.
+If the update download is interrupted, no ready marker is written. A record
+damaged by a power cut is ignored instead of turning the updater off, because an
+oven that can't update has to be opened. `min_sequence` still blocks anything
+older than the installer.
 
-The active system copy survives normal reboots. A factory reset restores the
-installer-baked APP image from the SAP fallback slot, so the wireless-updated
-Chef build is not retained across that reset. The fallback `updater.json`
-contains `min_sequence`, which prevents replaying anything older than the
-installer baseline. Check for updates again after a factory reset.
+A factory reset restores the installer's `/system` from the SAP fallback slot,
+so wireless updates are not retained across it. Check for updates again after a
+factory reset. If only `/data` was wiped, the installed release is offered again
+to bring the recipes back.

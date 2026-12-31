@@ -62,7 +62,7 @@ fi
 
 cd golocal
 unformatted="$(gofmt -l \
-  main.go rest.go status.go updater.go updater_test.go \
+  main.go rest.go status.go updater*.go \
   netenv.go roots.go netenv_test.go roots_test.go settings.go settings_test.go \
   internal/update/*.go cmd/june-update-publisher/*.go cmd/june-wireless-update/*.go)"
 if [ -n "$unformatted" ]; then

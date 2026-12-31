@@ -34,6 +34,28 @@ const (
 	MaxArtifactBytes       = 384 << 20
 )
 
+// Artifact types: an Android app, a static ARMv7 program, or a ZIP of files.
+const (
+	TypeAPK     = "apk"
+	TypeBinary  = "binary"
+	TypeContent = "content"
+)
+
+// ArtifactTypes lists everything a release can replace.  The boot image, the
+// system image and june_reaper.sh (which installs updates and undoes bad ones)
+// are left out on purpose: they need the USB installer.
+var ArtifactTypes = map[string]string{
+	"chef":          TypeAPK,
+	"june-local":    TypeBinary,
+	"june-camerad":  TypeBinary,
+	"recipes":       TypeContent,
+	"jcm":           TypeAPK,
+	"remotes":       TypeAPK,
+	"mediacapturer": TypeAPK,
+	"june-dns":      TypeAPK,
+	"june-light":    TypeAPK,
+}
+
 type Manifest struct {
 	Schema        int        `json:"schema"`
 	Channel       string     `json:"channel"`
@@ -125,11 +147,12 @@ func ValidateManifest(m *Manifest, expectedChannel, expectedTarget, appVersion s
 	seenFile := map[string]bool{}
 	for i := range m.Artifacts {
 		a := &m.Artifacts[i]
-		if !oneOf(a.ID, "chef") {
+		want, known := ArtifactTypes[a.ID]
+		if !known {
 			return fmt.Errorf("artifact %d has unsupported id %q", i, a.ID)
 		}
-		if a.Type != "apk" {
-			return fmt.Errorf("artifact %s: only APK updates are supported", a.ID)
+		if a.Type != want {
+			return fmt.Errorf("artifact %s: type is %q, expected %q", a.ID, a.Type, want)
 		}
 		if !SafeRelativePath(a.File) {
 			return fmt.Errorf("artifact %s: unsafe file path", a.ID)
@@ -154,9 +177,6 @@ func ValidateManifest(m *Manifest, expectedChannel, expectedTarget, appVersion s
 		if a.VersionCode < 0 {
 			return fmt.Errorf("artifact %s has a negative version_code", a.ID)
 		}
-	}
-	if !seenID["chef"] {
-		return errors.New("manifest does not contain the chef artifact")
 	}
 	return nil
 }

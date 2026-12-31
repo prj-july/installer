@@ -125,7 +125,7 @@ h2{font:600 15px/1.2 "Barlow Semi Condensed",sans-serif;letter-spacing:.12em;tex
     if (!u.enabled) return ['Updates aren’t set up', 'warn'];
     if (busy === 'check') return ['Checking for an update…', ''];
     if (busy === 'stage') return ['Downloading and checking the update…', ''];
-    if (busy === 'restore') return ['Getting the previous app ready…', ''];
+    if (busy === 'restore') return ['Getting the previous version ready…', ''];
     if (u.pending) return ['Ready. Restart the oven to finish.', 'warn'];
     if (u.state === 'update-available' && u.available) return [u.available.release + ' is available', 'warn'];
     if (u.state === 'error') return ['The last update attempt failed', 'bad'];
@@ -148,9 +148,16 @@ h2{font:600 15px/1.2 "Barlow Semi Condensed",sans-serif;letter-spacing:.12em;tex
     }
     var off = busy ? ' disabled' : '';
     var avail = u.available, pending = u.pending, restore = u.restore;
+    if (u.trial && u.trial.state === 'undoing') {
+      html += '<div class="notice bad"><b>The last update didn’t work</b>Turn the oven off and on at the wall when it isn’t cooking. It puts the version from before back while it starts.</div>';
+    } else if (u.trial) {
+      html += '<div class="notice">Checking the new version. The oven goes back by itself if it doesn’t work.</div>';
+    } else if (u.failed) {
+      html += '<div class="notice bad"><b>' + esc(u.failed.release) + ' didn’t work on this oven</b>The version from before is back.</div>';
+    }
     if (pending) {
       html += '<div class="notice warn"><b>Restart the oven to finish</b>' + esc(pending.release) +
-        ' is downloaded and checked. Turn the oven off and on at the wall when it isn’t cooking. It keeps the current app as a backup.</div>';
+        ' is downloaded and checked. Turn the oven off and on at the wall when it isn’t cooking. It keeps the current version and goes back by itself if the new one doesn’t work.</div>';
     } else if (confirming === 'stage' && avail) {
       html += '<div class="notice"><b>Install ' + esc(avail.release) + '?</b>It downloads now' +
         (avail.artifact_size ? ' (' + mb(avail.artifact_size) + ')' : '') +
@@ -158,7 +165,7 @@ h2{font:600 15px/1.2 "Barlow Semi Condensed",sans-serif;letter-spacing:.12em;tex
         '<div class="row"><button class="btn ghost" data-act="cancel"' + off + '>Not now</button>' +
         '<button class="btn ember" data-act="stage"' + off + '>Install</button></div>';
     } else if (confirming === 'restore' && restore) {
-      html += '<div class="notice"><b>Go back to the previous app?</b>The app from before ' + esc(restore.undoes) +
+      html += '<div class="notice"><b>Go back to the previous version?</b>The version from before ' + esc(restore.undoes) +
         ' goes back in the next time the oven restarts.</div>' +
         '<div class="row"><button class="btn ghost" data-act="cancel"' + off + '>Not now</button>' +
         '<button class="btn ember" data-act="restore"' + off + '>Go back</button></div>';
@@ -169,7 +176,7 @@ h2{font:600 15px/1.2 "Barlow Semi Condensed",sans-serif;letter-spacing:.12em;tex
       }
       html += '<button class="btn' + (avail && u.state === 'update-available' ? ' ghost' : '') + '" data-act="check"' + off + '>' +
         (busy === 'check' ? 'Checking…' : 'Check for updates') + '</button>';
-      if (restore) html += '<button class="btn ghost" data-act="ask-restore"' + off + '>Go back to the previous app</button>';
+      if (restore) html += '<button class="btn ghost" data-act="ask-restore"' + off + '>Go back to the previous version</button>';
     }
     if (message) html += '<div class="notice' + (message.bad ? ' bad' : '') + '">' + esc(message.text) + '</div>';
     else if (u.state === 'error' && u.last_error) html += '<div class="notice bad">' + esc(u.last_error) + '</div>';

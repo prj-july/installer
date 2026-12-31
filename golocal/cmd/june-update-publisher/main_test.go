@@ -95,3 +95,49 @@ func TestPublishAndVerifyRepository(t *testing.T) {
 		t.Fatalf("bundle holds %v", names)
 	}
 }
+
+func TestPublishRecipesFolder(t *testing.T) {
+	root := t.TempDir()
+	recipes := filepath.Join(root, "upstream-content")
+	if err := os.MkdirAll(filepath.Join(recipes, "programs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"catalog.json", "programs/toast.jcpb"} {
+		if err := os.WriteFile(filepath.Join(recipes, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, priv, err := updatelib.GenerateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes, err := updatelib.MarshalPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(root, "release.pem")
+	if err := os.WriteFile(key, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := func(out, artifact string) []string {
+		return []string{"-private-key", key, "-out", filepath.Join(root, out), "-release", "recipes-test", "-sequence", "42", "-artifact", artifact}
+	}
+	for _, out := range []string{"a", "b"} {
+		if err := publish(args(out, "recipes="+recipes)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _ := fileSHA256(filepath.Join(root, "a/artifacts/recipes-42.zip"))
+	b, _ := fileSHA256(filepath.Join(root, "b/artifacts/recipes-42.zip"))
+	if a == "" || a != b {
+		t.Fatalf("the same folder gave two different files: %q %q", a, b)
+	}
+	if err := updatelib.ValidateFile(updatelib.TypeContent, filepath.Join(root, "a/artifacts/recipes-42.zip")); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"june-local=" + key, "kernel=" + key, "chef=" + recipes} {
+		if err := publish(args("bad", bad)); err == nil {
+			t.Fatalf("published %s", bad)
+		}
+	}
+}

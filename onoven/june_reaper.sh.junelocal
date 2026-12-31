@@ -201,6 +201,365 @@ done
 
 while [ ! -f /proc/collector ]; do sleep 2; done
 
+# --- June Local: wireless updates -------------------------------------------
+# june-local downloads and checks a release and leaves it in
+# /data/june/updates/transactions/TXN, named by /data/june/updates/ready. This
+# script puts it in place before Android starts, and undoes it when it is bad:
+#
+#   1. Copy every file it is about to replace to $UPD_PREV.
+#   2. Write $UPD_TRIAL: "TXN 1", the number of starts with the new version.
+#   3. Replace the files. Chef follows once its encrypted folder is mounted.
+#   4. june-local writes TXN to /data/june/updates/confirmed when the new
+#      version has worked for a few minutes, which ends the trial.
+#   5. A version not confirmed after two starts is undone at the third. If
+#      Android starts but june-local never confirms, upd_watchdog puts the old
+#      june-local back without a restart.
+#
+# Every step can be cut short by a power loss and is done again at the next
+# start. Nothing here may stop the oven from starting.
+#
+# This script, the boot image and the system image are never updated this way:
+# they are what makes undoing possible.
+B=/system/bin/busybox
+UPD=/data/june/updates
+UPD_READY=$UPD/ready
+UPD_REQUEST=$UPD/restore-request.json
+UPD_SYS=/system/etc/june/update
+UPD_PREV=$UPD_SYS/previous
+UPD_TRIAL=$UPD_SYS/trial
+UPD_RECORD=/system/etc/june/chef_update.json
+UPD_RECIPES=/data/june/upstream-content
+UPD_FILES="june-local june-camerad jcm_nopin.apk remotes_nopin.apk mediacapturer_nopin.apk JuneDns.apk JuneLight.apk"
+CHEF_BACKUP=/data/june/chef_stock_backup.apk
+UPD_MODE=""
+UPD_REASON=""
+UPD_TXN=""
+UPD_DIR=""
+UPD_CHEF=""
+TRIAL_TXN=""
+TRIAL_STARTS=0
+
+upd_log() {
+   $B mkdir -p /data/june/logs
+   echo "$*" >> /data/june/logs/updater.log 2>/dev/null
+   $B chmod 0644 /data/june/logs/updater.log 2>/dev/null
+   logi "june-local update: $*"
+}
+
+upd_dest() {
+   case "$1" in
+      june-local|june-camerad) echo "/system/xbin/$1" ;;
+      JuneDns.apk) echo /system/app/JuneDns/JuneDns.apk ;;
+      JuneLight.apk) echo /system/app/JuneLight/JuneLight.apk ;;
+      *) echo "/system/etc/june/$1" ;;
+   esac
+}
+
+# Replace DEST with SRC in one step: a power cut leaves the old or the new file.
+upd_put() {
+   put_mode=0644
+   case "$2" in /system/xbin/*) put_mode=0755 ;; esac
+   rm -f "$2.june-new"
+   if cp -f "$1" "$2.june-new" 2>/dev/null && $B chmod $put_mode "$2.june-new" && sync && \
+      $B cmp -s "$1" "$2.june-new" && $B mv -f "$2.june-new" "$2"; then
+      sync
+      return 0
+   fi
+   rm -f "$2.june-new"
+   return 1
+}
+
+upd_set_trial() {
+   echo "$1 $2" > "$UPD_TRIAL.new" && $B mv -f "$UPD_TRIAL.new" "$UPD_TRIAL" && sync
+}
+
+upd_valid_txn() {
+   case "$1" in txn-*) ;; *) return 1 ;; esac
+   [ "${#1}" -eq 36 ] || return 1
+   case "${1#txn-}" in *[!0-9a-f]*) return 1 ;; esac
+   return 0
+}
+
+# Sets UPD_TXN and UPD_DIR when a complete, undamaged release is staged.
+upd_find_ready() {
+   [ -f "$UPD_READY" ] || return 1
+   ready_txn="$(cat "$UPD_READY" 2>/dev/null)"
+   if ! upd_valid_txn "$ready_txn"; then
+      upd_log "refused: the ready marker is invalid"
+      return 1
+   fi
+   ready_dir="$UPD/transactions/$ready_txn"
+   if [ ! -s "$ready_dir/pending.json" ] || [ ! -s "$ready_dir/pending.sha256" ]; then
+      upd_log "refused: $ready_txn is incomplete"
+      return 1
+   fi
+   ready_ok=1
+   while read -r want name; do
+      case "$name" in
+         upstream-content)
+            # Moved into place already when an earlier start was cut short.
+            have="$(cat "$ready_dir/$name/.june-update" 2>/dev/null || cat "$UPD_RECIPES/.june-update" 2>/dev/null)" ;;
+         chef_cookmodes.apk|june-local|june-camerad|jcm_nopin.apk|remotes_nopin.apk|mediacapturer_nopin.apk|JuneDns.apk|JuneLight.apk)
+            have="$($B sha256sum "$ready_dir/$name" 2>/dev/null | $B awk '{print $1}')" ;;
+         *) have="" ;;
+      esac
+      if [ -z "$want" ] || [ "$have" != "$want" ]; then
+         ready_ok=0
+         upd_log "refused: $ready_txn, $name is damaged"
+      fi
+   done < "$ready_dir/pending.sha256"
+   [ "$ready_ok" = 1 ] || return 1
+   UPD_TXN="$ready_txn"
+   UPD_DIR="$ready_dir"
+}
+
+# Step 1 and 2. Only for a release that was not started before: later on, the
+# files to keep are already replaced.
+upd_keep_previous() {
+   rm -rf "$UPD_PREV"
+   $B mkdir -p "$UPD_PREV/files" || return 1
+   for name in $UPD_FILES; do
+      [ -f "$UPD_DIR/$name" ] || continue
+      dest="$(upd_dest "$name")"
+      cp -f "$dest" "$UPD_PREV/files/$name" 2>/dev/null && $B cmp -s "$dest" "$UPD_PREV/files/$name" || return 1
+   done
+   cp -f "$UPD_DIR/pending.json" "$UPD_PREV/new.json" || return 1
+   if [ -s "$UPD/applied.json" ]; then
+      cp -f "$UPD/applied.json" "$UPD_PREV/applied.json" || return 1
+   elif [ -s "$UPD_RECORD" ]; then
+      cp -f "$UPD_RECORD" "$UPD_PREV/applied.json" || return 1
+   fi
+   # Leftovers of an older update must not be mistaken for this one's.
+   rm -f "$UPD/chef_rollback.apk"
+   rm -rf "$UPD_RECIPES.previous"
+   echo 1 > "$UPD_PREV/complete" && sync
+}
+
+upd_install_files() {
+   for name in $UPD_FILES; do
+      [ -f "$UPD_DIR/$name" ] || continue
+      if ! upd_put "$UPD_DIR/$name" "$(upd_dest "$name")"; then
+         upd_log "failed: could not write $name"
+         return 1
+      fi
+   done
+   if [ -d "$UPD_DIR/upstream-content" ]; then
+      echo 1 > "$UPD_PREV/recipes" && sync || return 1
+      if [ -d "$UPD_RECIPES" ]; then
+         $B mv "$UPD_RECIPES" "$UPD_RECIPES.previous" || return 1
+      fi
+      $B mv "$UPD_DIR/upstream-content" "$UPD_RECIPES" || return 1
+      sync
+   fi
+   return 0
+}
+
+upd_restore_files() {
+   for name in $UPD_FILES; do
+      [ -f "$UPD_PREV/files/$name" ] || continue
+      upd_put "$UPD_PREV/files/$name" "$(upd_dest "$name")" || upd_log "failed: could not put $name back"
+   done
+   if [ -f "$UPD_PREV/recipes" ] && [ -d "$UPD_RECIPES.previous" ]; then
+      rm -rf "$UPD_RECIPES"
+      $B mv "$UPD_RECIPES.previous" "$UPD_RECIPES"
+   fi
+   sync
+}
+
+# Records what the oven runs now, and forgets the update and its copies.
+upd_finish_rollback() {
+   if [ "$UPD_REASON" = requested ]; then
+      cp -f "$UPD_REQUEST" "$UPD/applied.json" && cp -f "$UPD_REQUEST" "$UPD_RECORD"
+   else
+      cp -f "$UPD_PREV/new.json" "$UPD_SYS/failed.json" 2>/dev/null
+      if [ -s "$UPD_PREV/applied.json" ]; then
+         cp -f "$UPD_PREV/applied.json" "$UPD/applied.json" && cp -f "$UPD_PREV/applied.json" "$UPD_RECORD"
+      else
+         rm -f "$UPD/applied.json" "$UPD_RECORD"
+      fi
+   fi
+   $B chmod 0644 "$UPD/applied.json" "$UPD_RECORD" "$UPD_SYS/failed.json" 2>/dev/null
+   sync
+   # The trial goes last: until then the next start does all of this again.
+   if [ -n "$TRIAL_TXN" ] || [ "$UPD_REASON" = requested ]; then
+      rm -f "$UPD_READY"
+      [ -n "$TRIAL_TXN" ] && rm -rf "$UPD/transactions/$TRIAL_TXN"
+   fi
+   sync
+   rm -f "$UPD_TRIAL" "$UPD_REQUEST"
+   sync
+   rm -rf "$UPD_PREV"
+   rm -f "$UPD/chef_rollback.apk"
+   sync
+   upd_log "done: the version from before is back ($UPD_REASON)"
+}
+
+upd_finish_install() {
+   if cp -f "$UPD_DIR/pending.json" "$UPD_RECORD" && $B cmp -s "$UPD_DIR/pending.json" "$UPD_RECORD" && \
+      cp -f "$UPD_DIR/pending.json" "$UPD/applied.json" && $B cmp -s "$UPD_DIR/pending.json" "$UPD/applied.json"; then
+      $B chmod 0644 "$UPD_RECORD" "$UPD/applied.json"
+      sync
+      rm -f "$UPD_READY" && sync
+      rm -rf "$UPD_DIR"
+      upd_log "applied: $UPD_TXN, on trial"
+   else
+      upd_log "failed: $UPD_TXN is in place but could not be recorded; trying again at the next start"
+   fi
+}
+
+# Decides what this start does, and does the part that comes before Chef.
+upd_prepare() {
+   if [ -f "$UPD_TRIAL" ]; then
+      read -r TRIAL_TXN TRIAL_STARTS < "$UPD_TRIAL"
+      case "$TRIAL_STARTS" in ''|*[!0-9]*) TRIAL_STARTS=9 ;; esac
+      upd_valid_txn "$TRIAL_TXN" || TRIAL_TXN=txn-unknown
+   fi
+   if [ -z "$TRIAL_TXN" ] && [ ! -f "$UPD_READY" ] && [ ! -f "$UPD_REQUEST" ]; then
+      return
+   fi
+   mount -o rw,remount /system
+   $B mkdir -p "$UPD_SYS"
+   if [ -n "$TRIAL_TXN" ] && [ "$(cat "$UPD/confirmed" 2>/dev/null)" = "$TRIAL_TXN" ]; then
+      rm -f "$UPD_TRIAL" "$UPD_SYS/failed.json" && sync
+      upd_log "confirmed: $TRIAL_TXN works"
+      TRIAL_TXN=""
+   fi
+
+   if [ -f "$UPD_REQUEST" ] && [ ! -f "$UPD_PREV/complete" ]; then
+      rm -f "$UPD_REQUEST"
+      upd_log "refused: there is no earlier version to go back to"
+   fi
+   if [ -f "$UPD_REQUEST" ]; then
+      UPD_MODE=rollback; UPD_REASON=requested
+   elif [ -n "$TRIAL_TXN" ] && [ "$TRIAL_STARTS" -ge 2 ]; then
+      UPD_MODE=rollback; UPD_REASON=failed
+   elif upd_find_ready && { [ -z "$TRIAL_TXN" ] || [ "$TRIAL_TXN" = "$UPD_TXN" ]; }; then
+      UPD_MODE=install
+   fi
+
+   case "$UPD_MODE" in
+      rollback)
+         upd_log "undoing ${TRIAL_TXN:-the last update} ($UPD_REASON)"
+         # June Local must not confirm it if this takes more than one start.
+         [ -n "$TRIAL_TXN" ] && upd_set_trial "$TRIAL_TXN" 9
+         upd_restore_files
+         # apply_staged_apk writes its own backup, so take this one away first.
+         if [ -f "$UPD_PREV/chef" ]; then
+            [ -f "$UPD/chef_rollback.apk" ] || $B mv -f "$CHEF_BACKUP" "$UPD/chef_rollback.apk" 2>/dev/null
+            if [ "$($B sha256sum "$UPD/chef_rollback.apk" 2>/dev/null | $B awk '{print $1}')" = "$(cat "$UPD_PREV/chef")" ]; then
+               UPD_CHEF="$UPD/chef_rollback.apk"
+            else
+               upd_log "failed: the old cooking app is missing or damaged; keeping the new one"
+            fi
+         fi
+         [ -n "$UPD_CHEF" ] || upd_finish_rollback
+         ;;
+      install)
+         if [ -z "$TRIAL_TXN" ]; then
+            if ! upd_keep_previous || ! upd_set_trial "$UPD_TXN" 1; then
+               # Nothing is replaced yet. Leave it staged; the oven starts as it was.
+               rm -rf "$UPD_PREV"
+               rm -f "$UPD_TRIAL"
+               upd_log "failed: could not keep a copy of the current version; not updating"
+               UPD_MODE=""
+               return
+            fi
+            TRIAL_TXN="$UPD_TXN"
+         else
+            upd_set_trial "$TRIAL_TXN" $((TRIAL_STARTS + 1))
+         fi
+         if ! upd_install_files; then
+            UPD_REASON=failed
+            upd_restore_files
+            upd_finish_rollback
+            UPD_MODE=""
+            TRIAL_TXN=""
+         elif [ -f "$UPD_DIR/chef_cookmodes.apk" ]; then
+            UPD_CHEF="$UPD_DIR/chef_cookmodes.apk"
+         else
+            upd_finish_install
+         fi
+         ;;
+      *)
+         if [ -n "$TRIAL_TXN" ]; then
+            upd_set_trial "$TRIAL_TXN" $((TRIAL_STARTS + 1))
+            upd_log "start $((TRIAL_STARTS + 1)) of $TRIAL_TXN, not confirmed yet"
+         fi
+         ;;
+   esac
+}
+
+# The rest, once apply_staged_apk has put UPD_CHEF in place (or not).
+upd_after_chef() {
+   case "$1" in
+      applied|already-applied)
+         # The copy in /system is applied again at every start, so it has to be
+         # this version, or absent when it doesn't fit.
+         if ! cp -f "$UPD_CHEF" /system/etc/june/chef_cookmodes.apk 2>/dev/null || \
+            ! $B cmp -s "$UPD_CHEF" /system/etc/june/chef_cookmodes.apk; then
+            rm -f /system/etc/june/chef_cookmodes.apk
+            upd_log "no room for a second copy of the cooking app on /system; the installed one stays"
+         fi
+         rm -f /data/june/chef_cookmodes.apk
+         sync
+         if [ "$UPD_MODE" = rollback ]; then
+            upd_finish_rollback
+            rm -f "$CHEF_BACKUP"
+         else
+            [ -f "$UPD_PREV/chef" ] || $B sha256sum "$CHEF_BACKUP" 2>/dev/null | $B awk '{print $1}' > "$UPD_PREV/chef"
+            sync
+            upd_finish_install
+         fi
+         ;;
+      *)
+         if [ "$UPD_MODE" = install ]; then
+            upd_log "failed: the cooking app could not be replaced; undoing the rest"
+            UPD_REASON=failed
+            upd_restore_files
+            upd_finish_rollback
+            UPD_MODE=""
+            TRIAL_TXN=""
+         else
+            upd_log "failed: could not put the old cooking app back; trying again at the next start"
+         fi
+         ;;
+   esac
+}
+
+# Android may start fine while june-local doesn't, and then nobody can reach
+# the oven to undo it. Put the old programs back, which init starts again, and
+# leave the rest of the undoing to the next start.
+upd_watchdog() {
+   i=0
+   while [ "$(getprop sys.boot_completed)" != 1 ]; do
+      i=$((i + 1))
+      [ "$i" -gt 180 ] && return
+      sleep 5
+   done
+   i=0
+   while [ "$i" -lt 96 ]; do
+      [ "$(cat "$UPD/confirmed" 2>/dev/null)" = "$TRIAL_TXN" ] && return
+      sleep 5
+      i=$((i + 1))
+   done
+   mount -o rw,remount /system
+   upd_set_trial "$TRIAL_TXN" 9
+   upd_log "$TRIAL_TXN was not confirmed; it is undone at the next start"
+   for name in june-local june-camerad; do
+      [ -f "$UPD_PREV/files/$name" ] || continue
+      upd_put "$UPD_PREV/files/$name" "/system/xbin/$name" || continue
+      for f in /proc/[0-9]*/cmdline; do
+         if $B grep -q "^/system/xbin/$name" "$f" 2>/dev/null; then
+            pid="${f#/proc/}"
+            kill -9 "${pid%/cmdline}"
+         fi
+      done
+      upd_log "the old $name is back until then"
+   done
+}
+
+upd_prepare
+
 # --- June Local: pick the staged JCM patch, if any -------------------------
 JCM_STAGE=""
 if [ -f /system/etc/june/jcm_nopin.apk ]; then
@@ -227,44 +586,11 @@ fi
 
 # --- June Local: pick the staged Chef (cook modes) patch, if any ------------
 CHEF_STAGE=""
-UPDATE_READY=/data/june/updates/ready
-UPDATE_TXN=""
-UPDATE_TXN_DIR=""
-UPDATE_CHEF_STAGE=""
-UPDATE_PENDING=""
-UPDATE_HASH=""
-if [ -f "$UPDATE_READY" ]; then
-   UPDATE_TXN="$(cat "$UPDATE_READY" 2>/dev/null)"
-   case "$UPDATE_TXN" in
-      txn-*) [ "${#UPDATE_TXN}" -eq 36 ] || UPDATE_TXN="" ;;
-      *) UPDATE_TXN="" ;;
-   esac
-   if [ -n "$UPDATE_TXN" ]; then
-      UPDATE_TXN_HEX="${UPDATE_TXN#txn-}"
-      case "$UPDATE_TXN_HEX" in *[!0-9a-f]*|"") UPDATE_TXN="" ;; esac
-   fi
-   if [ -n "$UPDATE_TXN" ]; then
-      UPDATE_TXN_DIR="/data/june/updates/transactions/$UPDATE_TXN"
-      UPDATE_CHEF_STAGE="$UPDATE_TXN_DIR/chef_cookmodes.apk"
-      UPDATE_PENDING="$UPDATE_TXN_DIR/pending.json"
-      UPDATE_HASH="$UPDATE_TXN_DIR/pending.sha256"
-      UPDATE_EXPECTED_SHA="$(/system/bin/busybox awk 'NR==1 {print $1}' "$UPDATE_HASH" 2>/dev/null)"
-      UPDATE_ACTUAL_SHA="$(/system/bin/busybox sha256sum "$UPDATE_CHEF_STAGE" 2>/dev/null | /system/bin/busybox awk '{print $1}')"
-      if [ -f "$UPDATE_PENDING" ] && [ -n "$UPDATE_EXPECTED_SHA" ] && \
-         [ -n "$UPDATE_ACTUAL_SHA" ] && [ "$UPDATE_EXPECTED_SHA" = "$UPDATE_ACTUAL_SHA" ]; then
-         CHEF_STAGE="$UPDATE_CHEF_STAGE"
-      else
-         UPDATE_CHEF_STAGE=""
-         logi "june-local: committed wireless update is incomplete or failed sha256 verification"
-      fi
-   else
-      logi "june-local: update commit marker is invalid; refusing wireless Chef staging"
-   fi
-fi
-
-if [ -z "$CHEF_STAGE" ] && [ ! -f "$UPDATE_READY" ] && [ -f /system/etc/june/chef_cookmodes.apk ]; then
+if [ -n "$UPD_CHEF" ]; then
+   CHEF_STAGE="$UPD_CHEF"
+elif [ -f /system/etc/june/chef_cookmodes.apk ]; then
    CHEF_STAGE=/system/etc/june/chef_cookmodes.apk
-elif [ -z "$CHEF_STAGE" ] && [ ! -f "$UPDATE_READY" ] && [ -f /data/june/chef_cookmodes.apk ]; then
+elif [ -f /data/june/chef_cookmodes.apk ]; then
    CHEF_STAGE=/data/june/chef_cookmodes.apk
 fi
 
@@ -372,7 +698,7 @@ apply_staged_apk() {
          # back to the stock read-only mount. A /system copy stays in its
          # current system slot for the next boot.
          case "$stage" in
-            "$UPDATE_CHEF_STAGE") ;;
+            "$UPD"/*) ;;
             /data/june/*) rm -f "$stage" ;;
          esac
       else
@@ -410,40 +736,8 @@ if [ -n "$MEDIACAPTURER_STAGE" ]; then
 fi
 if [ -n "$CHEF_STAGE" ]; then
    apply_staged_apk "$CHEF_STAGE" /system/priv-app/Chef/Chef.apk chef
-   if [ "$CHEF_STAGE" = "$UPDATE_CHEF_STAGE" ] && \
-      { [ "$APPLY_RESULT" = "applied" ] || [ "$APPLY_RESULT" = "already-applied" ]; }; then
-      /system/bin/busybox mkdir -p /system/etc/june /data/june/logs
-      if cp -f "$UPDATE_CHEF_STAGE" /system/etc/june/chef_cookmodes.apk 2>/dev/null && \
-         /system/bin/busybox cmp -s "$UPDATE_CHEF_STAGE" /system/etc/june/chef_cookmodes.apk; then
-         if cp -f "$UPDATE_PENDING" /data/june/updates/applied.json 2>/dev/null && \
-            /system/bin/busybox cmp -s "$UPDATE_PENDING" /data/june/updates/applied.json && \
-            cp -f "$UPDATE_PENDING" /system/etc/june/chef_update.json 2>/dev/null && \
-            /system/bin/busybox cmp -s "$UPDATE_PENDING" /system/etc/june/chef_update.json; then
-            /system/bin/busybox chmod 0644 /data/june/updates/applied.json
-            /system/bin/busybox chmod 0644 /system/etc/june/chef_update.json
-            sync
-            if rm -f "$UPDATE_READY" && sync; then
-               case "$UPDATE_TXN_DIR" in
-                  /data/june/updates/transactions/txn-*) rm -rf "$UPDATE_TXN_DIR" ;;
-               esac
-               echo "applied: wireless signed update promoted to /system/etc/june; sequence metadata retained" >> /data/june/logs/updater.log
-               /system/bin/busybox chmod 0644 /data/june/logs/updater.log
-               logi "june-local: wireless Chef update applied, metadata promoted, transaction cleared"
-            else
-               echo "failed: update applied but commit marker could not be cleared" >> /data/june/logs/updater.log
-               /system/bin/busybox chmod 0644 /data/june/logs/updater.log 2>/dev/null
-               logi "june-local: wireless update applied but commit marker cleanup failed"
-            fi
-         else
-            echo "failed: live update applied but downgrade metadata promotion failed" >> /data/june/logs/updater.log
-            /system/bin/busybox chmod 0644 /data/june/logs/updater.log 2>/dev/null
-            logi "june-local: wireless Chef applied but persistent metadata promotion failed"
-         fi
-      else
-         echo "failed: live update applied but persistent Chef copy failed" >> /data/june/logs/updater.log
-         /system/bin/busybox chmod 0644 /data/june/logs/updater.log 2>/dev/null
-         logi "june-local: wireless Chef applied but persistent copy failed; retaining staged update"
-      fi
+   if [ -n "$UPD_CHEF" ]; then
+      upd_after_chef "$APPLY_RESULT"
    fi
 fi
 
@@ -468,6 +762,10 @@ if [ -d /data/june/upstream-content ]; then
    if [ ! -e /capture/upstream-content ]; then
       /system/bin/busybox ln -s /data/june/upstream-content /capture/upstream-content
    fi
+fi
+
+if [ -n "$TRIAL_TXN" ] && [ -f "$UPD_TRIAL" ] && [ "$UPD_MODE" != rollback ]; then
+   upd_watchdog &
 fi
 
 # --- June Local: keep the server logs readable -----------------------------

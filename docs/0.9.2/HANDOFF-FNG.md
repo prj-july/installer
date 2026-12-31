@@ -46,7 +46,7 @@ instead: **home screen, next to Settings**, label **Project July**, icon
 - **June Local 0.9.2-test**, commit and build time, top-right and in the
   footer.
 - The existing update flow: **Check now**, **Download and get ready**,
-  **Restart to finish**, and **Go back to the previous app**.
+  **Restart to finish**, and **Go back to the previous version**.
 - **Phone access to /local** card: On/Off, with a confirmation before turning
   it off and a **Turn phone access back on** button when off.
   - Stored in `/data/june/settings.json` (`local_ui_disabled`), so it survives
@@ -117,7 +117,7 @@ test replaces the installed Chef APK and the june-local binary.
    - **Download and get ready**, then power-cycle. The boot applier verifies
      and applies the tile APK (already-applied if the baked bytes match), and
      **Check now** reports up-to-date at `2026102502`.
-   - **Go back to the previous app**, restart, and **Check now** reports up to
+   - **Go back to the previous version**, restart, and **Check now** reports up to
      date for the undone release.
    - If Check now still fails, capture `/local/status` (`network.dns`,
      `dns_source`, `ca_bundle` and `problems`) before restoring; that is the
@@ -132,6 +132,33 @@ test replaces the installed Chef APK and the june-local binary.
 5. Normal oven behavior: start a normal cook, and check that a remote toast
    level still works (the cook-modes/plan-index behavior is unchanged).
 6. If anything misbehaves, restore the backup with the June USB stick.
+
+## Wireless updates of June Local itself (added Dec 30)
+
+Use two signed files from Arch, installed with **Install from a file**. They
+don't touch the release server. Do this after the online update in the steps
+above, because their sequences are newer than the one on the server. Don't pass
+`broken.zip` on: it is signed, so any 0.9.2 oven would install it. It expires
+after 30 days.
+
+1. **A good one** (`good.zip`: June Local and the camera helper). Install it and
+   restart. `/local` says it is being checked, and after about three minutes
+   that note goes away. The build time in the footer is the new one, and the
+   live view still works.
+2. **A broken one** (`broken.zip`: a June Local that quits at once). Install it
+   and restart. The oven itself starts and cooks normally, `/local` doesn't
+   answer. Wait about eight minutes without touching the oven: `/local` comes
+   back by itself and says to restart. Restart. It names the release that
+   failed, and the version from step 1 is back.
+3. **Go back to the previous version**, after step 1 or any good update.
+
+If `/local` is still gone after ten minutes in step 2, turn the oven off and on
+twice. If that doesn't bring it back either, copy
+`/data/june/logs/updater.log` over ADB before restoring the backup.
+
+What only the oven can prove here: that Android's init starts the replaced
+program again, that a new file in `/system/xbin` is allowed to run, and that
+`/system` has room for the copies.
 
 ## Known risks / what only hardware can confirm
 
