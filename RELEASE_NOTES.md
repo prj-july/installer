@@ -19,6 +19,9 @@ versions can't reach the server, so it can't fetch its own fix.
   earlier, and v0.9.1 stopped halfway on those.
 - **Nothing is written until the layout checks out.** If the partition table is
   missing or damaged, the install stops first and says so.
+- **A failing storage chip is caught early.** The installer reads the boot image
+  back before it touches the rest of the oven, and says so when the chip looks
+  dead or read-only.
 - **Check for update works on the oven** (#17). It uses the oven's own DNS,
   also when Wi-Fi comes up late or the first DNS server is down, and it carries
   its own CA bundle.

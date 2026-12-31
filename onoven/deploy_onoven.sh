@@ -643,18 +643,18 @@ preflight_basic_trust_anchor() {
     echo "[-] certificate and the oven never connects.  The caller must export CA_SRC" >&2
     echo "[-] (the project CA) and CA_HASH (its openssl x509 -subject_hash_old)." >&2
     echo "[-] install.sh does this; a direct dev/bench invocation must pass both." >&2
-    echo "[-] Stopping here; the /system and /data partitions were not modified." >&2
+    echo "[-] Stopping here; nothing was written to the oven." >&2
     exit 1
   fi
   if ! command -v openssl >/dev/null 2>&1; then
     echo "[-] Refusing basic install: openssl is required to verify the CA trust anchor." >&2
-    echo "[-] Stopping here; the /system and /data partitions were not modified." >&2
+    echo "[-] Stopping here; nothing was written to the oven." >&2
     exit 1
   fi
   if ! ca_text="$(openssl x509 -in "$CA_SRC" -noout -text 2>/dev/null)"; then
     echo "[-] Refusing basic install: CA_SRC is not a readable X.509 certificate." >&2
     echo "[-] CA_SRC: $CA_SRC" >&2
-    echo "[-] Stopping here; the /system and /data partitions were not modified." >&2
+    echo "[-] Stopping here; nothing was written to the oven." >&2
     exit 1
   fi
   case "$ca_text" in
@@ -662,7 +662,7 @@ preflight_basic_trust_anchor() {
     *)
       echo "[-] Refusing basic install: CA_SRC is not a CA certificate." >&2
       echo "[-] CA_SRC: $CA_SRC (Basic Constraints CA:TRUE is absent)" >&2
-      echo "[-] Stopping here; the /system and /data partitions were not modified." >&2
+      echo "[-] Stopping here; nothing was written to the oven." >&2
       exit 1
       ;;
   esac
@@ -673,7 +673,7 @@ preflight_basic_trust_anchor() {
     echo "[-] CA_HASH:  $CA_HASH (from caller)" >&2
     echo "[-] computed: ${ca_derived:-<unreadable>} (openssl x509 -subject_hash_old)" >&2
     echo "[-] The anchor would be written under the wrong name and the oven would" >&2
-    echo "[-] not trust june-local's certificate.  Stopping here; the /system and /data partitions were not modified." >&2
+    echo "[-] not trust june-local's certificate.  Stopping here; nothing was written to the oven." >&2
     exit 1
   fi
 }
@@ -782,6 +782,12 @@ installer_version="${JUNE_VERSION:-$(cat "$SRC_DIR/VERSION" 2>/dev/null || echo 
 build_id="${JUNE_BUILD_ID:-$(cat "$SRC_DIR/BUILD_ID" 2>/dev/null || echo unknown)}"
 install_ip="${JUNE_OVEN_IP:-}"
 
+# Fail before writing to the oven when this basic install cannot install the
+# trust anchor that makes the project chain validate (a clean oven would reject
+# june-local's TLS certificate afterwards).  Custom/per-home installs are
+# exempt: they generate their CA and hash at install time.
+preflight_basic_trust_anchor
+
 # Everything above only reads.  Verify all target partitions before the first write.
 locate_partitions
 
@@ -798,6 +804,14 @@ if [ "$FLASH_BOOT" = "1" ]; then
   for part in LNX SLN; do
     echo "[*] flashing boot image to $part (seek=${PART_FIRST[$part]})"
     dd if="$BOOT_SRC" of="$DEV" bs=512 seek="${PART_FIRST[$part]}" conv=fsync status=none
+    # A failing eMMC can accept writes and keep the old data, so read the image
+    # back from the oven, not from this computer's cache.
+    blockdev --flushbufs "$DEV"
+    if ! cmp -s -n "$boot_size" "$BOOT_SRC" "$DEV" 0 "$((PART_FIRST[$part] * 512))"; then
+      echo "[-] The boot image on $part does not read back as written." >&2
+      echo "[-] The oven's storage chip (eMMC) may be failing or read-only. Stopping here; /system and /data were not changed." >&2
+      exit 1
+    fi
   done
   sync
   echo "[+] boot image flashed to LNX + SLN ($boot_size bytes)"
@@ -807,11 +821,6 @@ fi
 LOOP_APP="$(attach_partition APP)"
 mkdir -p "$APP_MNT"
 mount -t ext4 -o rw "$LOOP_APP" "$APP_MNT"
-# Fail before writing to the oven when this basic install cannot install the
-# trust anchor that makes the project chain validate (a clean oven would reject
-# june-local's TLS certificate afterwards).  Custom/per-home installs are
-# exempt: they generate their CA and hash at install time.
-preflight_basic_trust_anchor
 # Mint/collect the per-oven identity and build the account seed before the
 # first system partition is written: the seed is installed on APP and SAP.
 prepare_identity_assets "$APP_MNT"

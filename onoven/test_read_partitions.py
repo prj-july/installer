@@ -119,6 +119,12 @@ class ReadPartitions(unittest.TestCase):
         self.filesystems(LATE_DATA)
         self.assertRefused("no intact partition table")
 
+    def test_dead_chip(self):
+        self.image.truncate(0)
+        self.image.write((b"ER18" * 128) * 4096)
+        self.image.flush()
+        self.assertRefused("storage chip has probably failed")
+
     def test_damaged_header(self):
         self.oven(LATE_DATA)
         self.put(SECTORS - 1, b"\xff", 40)
