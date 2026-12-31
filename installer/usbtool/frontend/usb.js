@@ -67,7 +67,7 @@ const ui = {
   bytes: null,           // {done, total, phase, t0}
   drives: null, drivesErr: "", showAll: false, sel: "",
   mode: "fresh", ack: false,
-  steps: [], progress: null, log: [], logOpen: false, error: "",
+  steps: [], progress: null, runT0: 0, log: [], logOpen: false, error: "",
   result: { ejected: false, ejectError: "" },
 };
 
@@ -260,7 +260,7 @@ const VIEWS = {
     const update = d.juneStick && ui.mode === "update";
     let choose = "";
     if (d.juneStick) {
-      choose = `<div class="opts">
+      choose = `<div class="opts pair">
         ${opt("mode", "Update the installer", "Replaces the installer and keeps everything on JUNE: oven backups, logs and certificates.", ui.mode === "update", { radio: true, value: "update" })}
         ${opt("mode", "Erase and start fresh", "Deletes everything on the stick, including oven backups.", ui.mode === "fresh", { radio: true, value: "fresh" })}
       </div>`;
@@ -277,7 +277,7 @@ const VIEWS = {
     }
     const iso = ui.iso;
     const isoLine = `${esc(iso.version)}${iso.verified ? "" : " (not the published release)"}${iso.bios ? "" : " · UEFI only (this ISO has no legacy BIOS boot code)"}`;
-    return flow(2, `
+    return flow(2, `<div class="confirm">
       <p class="eyebrow">Step 3 of 3</p>
       <h1>${update ? "Update this June stick" : `Erase ${esc(stickName(d))}?`}</h1>
       <p class="muted">${esc(d.name)} · ${size(d.size)} · ${esc(d.bus)}<br>Installer: ${isoLine}</p>
@@ -286,7 +286,7 @@ const VIEWS = {
         <button class="btn ghost" type="button" data-do="back">Back</button>
         ${update ? `<button class="btn ember" type="button" data-do="write">Update the stick</button>`
                  : `<button class="btn danger" type="button" data-do="write"${ui.ack ? "" : " disabled"}>Erase and create the stick</button>`}
-      </div>`);
+      </div></div>`);
   },
 
   run() {
@@ -356,7 +356,11 @@ function updateRun() {
   set("r-st", `${MARK.run}<span>${esc(ui.steps[p.step] || "Working")}</span>`);
   const bar = $("#r-bar");
   if (bar) bar.style.setProperty("--p", p.overall.toFixed(4));
-  set("r-facts", esc(p.detail || ""));
+  // Erasing reports little and can seem stuck, so it gets a running clock.
+  const secs = Math.floor((Date.now() - ui.runT0) / 1000);
+  set("r-facts", p.step === 0 && ui.mode === "fresh"
+    ? `<b>Erasing · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}</b> · this can take a few minutes, and the percentage may stop for a while.<br>${esc(p.detail || "")}`
+    : esc(p.detail || ""));
   set("r-tracker", ui.steps.map((s, i) => {
     const cls = i < p.step ? "done" : i === p.step ? "on" : "";
     return `<li class="${cls}"${cls === "on" ? ' aria-current="step"' : ""}><span class="n">${i < p.step ? CHECK : ""}</span><span>${esc(s)}</span></li>`;
@@ -373,10 +377,16 @@ function updateRun() {
 /* ---- Actions ----------------------------------------------------------- */
 
 let drivePoll = 0;
+let runClock = 0;
 
 function show(view) {
   ui.view = view;
   clearInterval(drivePoll);
+  clearInterval(runClock);
+  if (view === "run") {
+    ui.runT0 = Date.now();
+    runClock = setInterval(updateRun, 1000);
+  }
   if (view === "drives") {
     refreshDrives();
     drivePoll = setInterval(refreshDrives, 2000);
@@ -552,7 +562,7 @@ function mockApi() {
   let cancelled = false;
   return {
     // "#arm" previews the note an ARM computer shows.
-    Info: async () => ({ version: "1.2", os: "windows", guideUrl: "https://project-july.org/setup", arm: location.hash === "#arm" }),
+    Info: async () => ({ version: "1.3", os: "windows", guideUrl: "https://project-july.org/setup", arm: location.hash === "#arm" }),
     Release: async () => { await wait(400); return { version: "v0.9.0", url: "", sha256: "1db073270cadf6d8cd9f2b49480882ccd3dea2212f28ae8055f1698314ccbe98", size: 1416314880 }; },
     // "#one" leaves Releases out, to preview the latest.json-only screen.
     Releases: location.hash === "#one" ? undefined : async () => {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,7 @@ import (
 )
 
 // The Windows backend uses PowerShell's Storage cmdlets to list and find
-// disks and diskpart to partition and format them; both ship with Windows
+// disks, partition and format them, with diskpart as a fallback; both ship with Windows
 // 10 and 11.  The app runs elevated (requireAdministrator manifest).
 
 const createNoWindow = 0x08000000
@@ -32,6 +33,16 @@ func hidden(cmd *exec.Cmd) *exec.Cmd {
 
 // powershell runs script and returns its stdout.
 func powershell(ctx context.Context, script string) ([]byte, error) {
+	var out bytes.Buffer
+	err := powershellTo(ctx, &out, script)
+	if err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// powershellTo runs script and writes its stdout to w as it arrives.
+func powershellTo(ctx context.Context, w io.Writer, script string) error {
 	// -EncodedCommand (UTF-16LE, base64) runs the script as a whole; piping
 	// it to "-Command -" runs it line by line and breaks multi-line blocks.
 	full := "$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n" +
@@ -44,16 +55,15 @@ func powershell(ctx context.Context, script string) ([]byte, error) {
 	cmd := hidden(exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
 		"-EncodedCommand", base64.StdEncoding.EncodeToString(raw)))
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
+	cmd.Stdout, cmd.Stderr = w, &stderr
+	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if i := strings.Index(msg, "\n"); i > 0 {
 			msg = msg[:i]
 		}
-		return nil, fmt.Errorf("%s", strings.TrimSpace(msg+" ("+err.Error()+")"))
+		return fmt.Errorf("%s", strings.TrimSpace(msg+" ("+err.Error()+")"))
 	}
-	return out, nil
+	return nil
 }
 
 // allowVirtual lets tests use attached VHDs ("File Backed Virtual").
@@ -133,11 +143,60 @@ func diskNumber(d Drive) (int, error) {
 	return n, nil
 }
 
+// partition erases the disk and creates JUNEBOOT and JUNE.  It uses the
+// Storage cmdlets, because diskpart first waits for the Virtual Disk Service
+// to go through every disk in the computer, which can take a minute.
+// diskpart is the fallback for drives the cmdlets can't handle.
 func partition(ctx context.Context, d Drive, logf func(string, ...any)) (*mounts, error) {
 	n, err := diskNumber(d)
 	if err != nil {
 		return nil, err
 	}
+	defer pauseAutoPlay(ctx, logf)()
+	if err := storagePartition(ctx, n, logf); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		logf("That did not work (%v); trying diskpart, which can take a few minutes", err)
+		if err := diskpartPartition(ctx, n, logf); err != nil {
+			return nil, err
+		}
+	}
+	logf("Finding the new partitions")
+	return juneLetters(ctx, n)
+}
+
+// storagePartition creates the partitions with the Storage cmdlets.  A
+// removable stick stays MBR when it is cleared; other disks become RAW.
+func storagePartition(ctx context.Context, n int, logf func(string, ...any)) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	return powershellTo(ctx, &lineLogger{log: func(l string) { logf("%s", l) }}, fmt.Sprintf(`
+$n = %d
+function Say($s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
+$d = Get-Disk -Number $n
+if ($d.IsBoot -or $d.IsSystem) { throw 'this is the system disk' }
+if ($d.IsOffline) { Set-Disk -Number $n -IsOffline $false }
+if ($d.IsReadOnly) { Set-Disk -Number $n -IsReadOnly $false }
+if ($d.PartitionStyle -ne 'RAW') {
+  Say 'Erasing the old partitions'
+  Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false
+}
+if ((Get-Disk -Number $n).PartitionStyle -eq 'RAW') { Initialize-Disk -Number $n -PartitionStyle MBR }
+$style = (Get-Disk -Number $n).PartitionStyle
+if ($style -ne 'MBR') { throw "the partition table is still $style" }
+Say 'Creating %[2]s'
+$p = New-Partition -DiskNumber $n -Offset %[3]d -Size %[4]d -MbrType FAT32 -IsActive
+Say 'Formatting %[2]s'
+$p | Format-Volume -FileSystem FAT32 -NewFileSystemLabel %[2]s -Force -Confirm:$false | Out-Null
+Say 'Creating %[5]s'
+$p = New-Partition -DiskNumber $n -UseMaximumSize -MbrType IFS
+Say 'Formatting %[5]s'
+$p | Format-Volume -FileSystem exFAT -NewFileSystemLabel %[5]s -Force -Confirm:$false | Out-Null
+`, n, BootLabel, int64(BootPartStart*sectorSize), BootPartSize, DataLabel))
+}
+
+func diskpartPartition(ctx context.Context, n int, logf func(string, ...any)) error {
 	script := fmt.Sprintf(`select disk %d
 attributes disk clear readonly noerr
 online disk noerr
@@ -153,20 +212,85 @@ exit
 `, n, BootPartSize>>20, BootLabel, DataLabel)
 	f, err := os.CreateTemp("", "june-diskpart-*.txt")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer os.Remove(f.Name())
 	if _, err := f.WriteString(strings.ReplaceAll(script, "\n", "\r\n")); err != nil {
 		f.Close()
-		return nil, err
+		return err
 	}
 	f.Close()
-	out, err := hidden(exec.CommandContext(ctx, "diskpart.exe", "/s", f.Name())).CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("diskpart could not prepare disk %d: %s", n, lastLines(string(out), 4))
+	logf("Running diskpart")
+	out := &lineLogger{log: func(l string) { logf("diskpart: %s", l) }}
+	cmd := hidden(exec.CommandContext(ctx, "diskpart.exe", "/s", f.Name()))
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("diskpart could not prepare disk %d: %s", n, lastLines(out.all.String(), 4))
 	}
-	logf("diskpart: %s", lastLines(string(out), 1))
-	return juneLetters(ctx, n)
+	return nil
+}
+
+// lineLogger logs a command's output line by line as it arrives, without the
+// percentages that diskpart's format rewrites in place.
+type lineLogger struct {
+	all  bytes.Buffer
+	part []byte
+	log  func(string)
+}
+
+func (w *lineLogger) Write(p []byte) (int, error) {
+	w.all.Write(p)
+	w.part = append(w.part, p...)
+	for {
+		i := bytes.IndexByte(w.part, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		l := strings.TrimSpace(string(w.part[:i]))
+		if j := strings.LastIndexByte(l, '\r'); j >= 0 {
+			l = strings.TrimSpace(l[j+1:])
+		}
+		w.part = w.part[i+1:]
+		if l != "" {
+			w.log(l)
+		}
+	}
+}
+
+// pauseAutoPlay stops Windows' Shell Hardware Detection service and returns a
+// function that starts it again.  A stick gets a drive letter as soon as a
+// partition is created, before it is formatted.  AutoPlay then opens it in
+// Explorer, which asks to format the disk while diskpart is doing just that.
+// Only the running service is stopped, so if June USB is killed in between,
+// AutoPlay is back after a restart.  Failing to stop it is not an error: the
+// stick still works, the prompts just show.
+func pauseAutoPlay(ctx context.Context, logf func(string, ...any)) func() {
+	logf("Pausing AutoPlay")
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	// Stop-Service waits for as long as the service takes; this waits 10 s.
+	out, err := powershell(ctx, `
+$s = Get-Service ShellHWDetection
+if ($s.Status -eq 'Running') {
+  $s.Stop()
+  $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
+  'stopped'
+}`)
+	if err != nil {
+		logf("Could not pause AutoPlay; if Windows offers to format the stick, choose Cancel (%v)", err)
+	}
+	// After an error the service may still be stopping, so start it anyway.
+	if err == nil && strings.TrimSpace(string(out)) != "stopped" {
+		return func() {}
+	}
+	return func() {
+		logf("Turning AutoPlay back on")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := powershell(ctx, "Start-Service ShellHWDetection -WarningAction SilentlyContinue"); err != nil {
+			logf("Could not turn AutoPlay back on; it returns when Windows restarts (%v)", err)
+		}
+	}
 }
 
 func locate(ctx context.Context, d Drive, logf func(string, ...any)) (*mounts, error) {

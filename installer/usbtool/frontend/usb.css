@@ -61,6 +61,22 @@ body { -webkit-user-select: none; user-select: none; cursor: default; }
 .layout .lb { flex: 0 0 30%; box-shadow: inset 0 0 0 1px var(--tRim); background: linear-gradient(180deg, var(--tA), var(--tB)); }
 .layout .ld { flex: 1; box-shadow: inset 0 0 0 1px rgba(74,222,128,.45); background: rgba(74,222,128,.06); }
 
+/* The confirm screen fits the default window (1040 x 760) without scrolling;
+   in a smaller one its buttons stay in view. */
+.confirm h1 { font-size: clamp(36px, 4.6vw, 48px); }
+.confirm .muted { margin: 0; }
+.confirm .opts { margin: 14px 0; }
+.confirm .opt { padding: 14px 16px; }
+.confirm .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.confirm .layout { height: 56px; margin: 14px 0; }
+.confirm .warnline { margin: 14px 0; }
+.confirm .actions { margin-top: 18px; }
+@media (max-width: 900px) { .confirm .pair { grid-template-columns: 1fr; } }
+@media (max-width: 900px), (max-height: 700px) {
+  /* -40px is .main's bottom padding. */
+  .confirm .actions { position: sticky; bottom: -40px; margin-top: 0; padding: 12px 0; background: var(--bg2); border-top: 1px solid var(--line); }
+}
+
 .done-list { list-style: none; counter-reset: s; margin: 18px 0 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
 .done-list li { counter-increment: s; display: flex; gap: 12px; font: 400 17px/1.4 var(--f); }
 .done-list li::before { content: counter(s); flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font: 600 14px/1 var(--f); box-shadow: inset 0 0 0 1.5px var(--ember); color: var(--ember2); margin-top: -1px; }
