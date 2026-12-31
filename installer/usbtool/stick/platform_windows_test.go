@@ -76,6 +76,11 @@ func TestPartitionDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkLayout(t, id)
+	// The first run started from an empty disk; this one has partitions to erase.
+	if err := storagePartition(context.Background(), n, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	checkLayout(t, id)
 	resume := pauseAutoPlay(context.Background(), t.Logf)
 	if before == "Running" {
 		if s := serviceStatus(t); s != "Stopped" {
