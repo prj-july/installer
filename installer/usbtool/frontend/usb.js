@@ -260,7 +260,7 @@ const VIEWS = {
     const update = d.juneStick && ui.mode === "update";
     let choose = "";
     if (d.juneStick) {
-      choose = `<div class="opts">
+      choose = `<div class="opts pair">
         ${opt("mode", "Update the installer", "Replaces the installer and keeps everything on JUNE: oven backups, logs and certificates.", ui.mode === "update", { radio: true, value: "update" })}
         ${opt("mode", "Erase and start fresh", "Deletes everything on the stick, including oven backups.", ui.mode === "fresh", { radio: true, value: "fresh" })}
       </div>`;
@@ -277,7 +277,7 @@ const VIEWS = {
     }
     const iso = ui.iso;
     const isoLine = `${esc(iso.version)}${iso.verified ? "" : " (not the published release)"}${iso.bios ? "" : " · UEFI only (this ISO has no legacy BIOS boot code)"}`;
-    return flow(2, `
+    return flow(2, `<div class="confirm">
       <p class="eyebrow">Step 3 of 3</p>
       <h1>${update ? "Update this June stick" : `Erase ${esc(stickName(d))}?`}</h1>
       <p class="muted">${esc(d.name)} · ${size(d.size)} · ${esc(d.bus)}<br>Installer: ${isoLine}</p>
@@ -286,7 +286,7 @@ const VIEWS = {
         <button class="btn ghost" type="button" data-do="back">Back</button>
         ${update ? `<button class="btn ember" type="button" data-do="write">Update the stick</button>`
                  : `<button class="btn danger" type="button" data-do="write"${ui.ack ? "" : " disabled"}>Erase and create the stick</button>`}
-      </div>`);
+      </div></div>`);
   },
 
   run() {
