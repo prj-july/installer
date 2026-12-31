@@ -659,7 +659,7 @@ ventoy_remount_rw() {
 # loop device backed by it (the live system can end up with the boot USB
 # mounted through /dev/loopN, which `findmnt --source /dev/sdX` never matches).
 mounts_for_partition() {
-  local part lp
+  local part="$1" lp
   findmnt -rno TARGET --source "$part" 2>/dev/null || true
   command -v losetup >/dev/null 2>&1 || return 0
   while IFS= read -r lp; do
@@ -681,6 +681,28 @@ find_june_disk() {
     sz="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
     if [ "$sz" = "$EXPECTED_SIZE" ]; then
       printf '%s\n' "$dev"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# U-Boot shows the oven's eMMC as USB disk 0955:701a. If that disk is there with
+# the wrong size, print the size in bytes. Read it from sysfs: opening a failing
+# disk can block until it drops off the bus.
+wrong_oven_disk_size() {
+  local b d sz
+  for b in /sys/block/sd*; do
+    [ -e "$b/device" ] || continue
+    d="$(readlink -f "$b/device")"
+    while [ -n "$d" ] && [ ! -e "$d/idVendor" ]; do
+      d="${d%/*}"
+    done
+    [ "$(cat "$d/idVendor" "$d/idProduct" 2>/dev/null | tr -d '\n')" = "0955701a" ] || continue
+    sz="$(cat "$b/size" 2>/dev/null || true)"
+    sz=$(( ${sz:-0} * 512 ))
+    if [ "$sz" -gt 0 ] && [ "$sz" != "$EXPECTED_SIZE" ]; then
+      printf '%s\n' "$sz"
       return 0
     fi
   done
@@ -780,22 +802,38 @@ wait_for_ums() {
   sleep 2
 
   echo "[*] Waiting for the June eMMC block device (up to 60s)..."
-  for _ in $(seq 1 60); do
+  # Not "_" as the counter: bash overwrites $_ after every command.
+  local tick seen wrong=""
+  for tick in $(seq 1 60); do
+    # Check this first: a failing disk can be gone again within seconds.
+    seen="$(wrong_oven_disk_size || true)"
+    if [ -n "$seen" ] && [ "$seen" != "$wrong" ]; then
+      wrong="$seen"
+      echo "[!] The oven's storage came up with the wrong size: $wrong bytes, expected $EXPECTED_SIZE." >&2
+    fi
     DEV="$(find_june_disk || true)"
     if [ -n "$DEV" ] && [ -b "$DEV" ]; then
       echo "[*] target disk: $DEV (excluded boot/system disk: ${BOOT_OR_ROOT_DISK:-none})"
       export DEV
       return 0
     fi
-    if [ $(( _ % 5 )) -eq 0 ]; then
-      echo "[*] Still waiting for the June eMMC: $(( 60 - _ ))s remaining..."
+    if [ $(( tick % 5 )) -eq 0 ]; then
+      echo "[*] Still waiting for the June eMMC: $(( 60 - tick ))s remaining..."
     fi
     sleep 1
   done
 
-  echo "[-] June eMMC block device never appeared." >&2
-  echo "[-] Excluded boot/system disk: ${BOOT_OR_ROOT_DISK:-none}" >&2
-  echo "[-] Make sure the oven is in RCM (SW2 + power) and USB is connected." >&2
+  echo "[*] Excluded boot/system disk: ${BOOT_OR_ROOT_DISK:-none}"
+  # The GUI shows the last three "[-]" lines as the reason, so keep it to three.
+  if [ -n "$wrong" ]; then
+    echo "[-] The oven's storage has the wrong size: $wrong bytes instead of $EXPECTED_SIZE. The installer won't use it." >&2
+    echo "[-] Nothing was written to the oven. A wrong size can mean its storage chip (eMMC) is failing." >&2
+    echo "[-] Unplug the oven power, wait 5 seconds, then hold SW2 and power it on again (keep holding ~10s), and retry. If the size is wrong again, stop there. Help: $GUIDE_URL" >&2
+  else
+    echo "[-] The oven's storage (eMMC) didn't show up over USB within 60 seconds. Nothing was written to the oven." >&2
+    echo "[-] The bootloader loaded, so try another USB cable and a direct USB port (no hub)." >&2
+    echo "[-] Unplug the oven power, wait 5 seconds, then hold SW2 and power it on again (keep holding ~10s), and retry." >&2
+  fi
   return 1
 }
 
@@ -1115,7 +1153,7 @@ boot_writable_destination() {
 # loop device backed by it (the live system can end up with the boot USB
 # mounted through /dev/loopN, which `findmnt --source /dev/sdX` never matches).
 mounts_for_partition() {
-  local part lp
+  local part="$1" lp
   findmnt -rno TARGET --source "$part" 2>/dev/null || true
   command -v losetup >/dev/null 2>&1 || return 0
   while IFS= read -r lp; do
@@ -1398,6 +1436,28 @@ find_june_disk() {
   return 1
 }
 
+# U-Boot shows the oven's eMMC as USB disk 0955:701a. If that disk is there with
+# the wrong size, print the size in bytes. Read it from sysfs: opening a failing
+# disk can block until it drops off the bus.
+wrong_oven_disk_size() {
+  local b d sz
+  for b in /sys/block/sd*; do
+    [ -e "$b/device" ] || continue
+    d="$(readlink -f "$b/device")"
+    while [ -n "$d" ] && [ ! -e "$d/idVendor" ]; do
+      d="${d%/*}"
+    done
+    [ "$(cat "$d/idVendor" "$d/idProduct" 2>/dev/null | tr -d '\n')" = "0955701a" ] || continue
+    sz="$(cat "$b/size" 2>/dev/null || true)"
+    sz=$(( ${sz:-0} * 512 ))
+    if [ "$sz" -gt 0 ] && [ "$sz" != "$EXPECTED_SIZE" ]; then
+      printf '%s\n' "$sz"
+      return 0
+    fi
+  done
+  return 1
+}
+
 wait_for_ums() {
   DEV="$(find_june_disk || true)"
   if [ -n "$DEV" ] && [ -b "$DEV" ]; then
@@ -1478,18 +1538,36 @@ wait_for_ums() {
   fi
   sleep 2
   echo "[*] Waiting for the June eMMC block device (up to 60s)..."
-  for _ in $(seq 1 60); do
+  # Not "_" as the counter: bash overwrites $_ after every command.
+  local tick seen wrong=""
+  for tick in $(seq 1 60); do
+    # Check this first: a failing disk can be gone again within seconds.
+    seen="$(wrong_oven_disk_size || true)"
+    if [ -n "$seen" ] && [ "$seen" != "$wrong" ]; then
+      wrong="$seen"
+      echo "[!] The oven's storage came up with the wrong size: $wrong bytes, expected $EXPECTED_SIZE." >&2
+    fi
     DEV="$(find_june_disk || true)"
     if [ -n "$DEV" ] && [ -b "$DEV" ]; then
       echo "[*] target disk: $DEV (excluded boot/system disk: ${BOOT_OR_ROOT_DISK:-none})"
       return 0
     fi
-    if [ $(( _ % 5 )) -eq 0 ]; then
-      echo "[*] Still waiting for the June eMMC: $(( 60 - _ ))s remaining..."
+    if [ $(( tick % 5 )) -eq 0 ]; then
+      echo "[*] Still waiting for the June eMMC: $(( 60 - tick ))s remaining..."
     fi
     sleep 1
   done
-  echo "[-] June eMMC block device never appeared." >&2
+  echo "[*] Excluded boot/system disk: ${BOOT_OR_ROOT_DISK:-none}"
+  # The GUI shows the last three "[-]" lines as the reason, so keep it to three.
+  if [ -n "$wrong" ]; then
+    echo "[-] The oven's storage has the wrong size: $wrong bytes instead of $EXPECTED_SIZE. The installer won't use it." >&2
+    echo "[-] Nothing was written to the oven. A wrong size can mean its storage chip (eMMC) is failing." >&2
+    echo "[-] Unplug the oven power, wait 5 seconds, then hold SW2 and power it on again (keep holding ~10s), and retry. If the size is wrong again, stop there. Help: $GUIDE_URL" >&2
+  else
+    echo "[-] The oven's storage (eMMC) didn't show up over USB within 60 seconds. Nothing was written to the oven." >&2
+    echo "[-] The bootloader loaded, so try another USB cable and a direct USB port (no hub)." >&2
+    echo "[-] Unplug the oven power, wait 5 seconds, then hold SW2 and power it on again (keep holding ~10s), and retry." >&2
+  fi
   return 1
 }
 
