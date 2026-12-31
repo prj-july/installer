@@ -103,7 +103,7 @@ func uniqueStrings(in []string) []string {
 // then /etc/resolv.conf on a normal host, then the default gateway.
 func discoverDNS() dnsDiscovery {
 	dnsMu.Lock()
-	if !dnsCacheAt.IsZero() && time.Since(dnsCacheAt) < dnsCacheTTL {
+	if len(dnsCached.Servers) > 0 && time.Since(dnsCacheAt) < dnsCacheTTL {
 		d := dnsCached
 		dnsMu.Unlock()
 		return d
@@ -154,33 +154,39 @@ func discoverDNSUncached() dnsDiscovery {
 }
 
 // installDNSResolver makes net.DefaultResolver use the Android-provided DNS
-// servers.  Call it before the updater makes any request.
+// servers.  Call it before the updater makes any request.  june-local can start
+// before Wi-Fi is up, so the servers are looked up again for every query.
 func installDNSResolver() {
 	if !androidHost() {
 		return
 	}
-	d := discoverDNS()
-	if len(d.Servers) == 0 {
-		logLine("[net] no DNS resolver discovered (getprop/dhcp/resolv.conf/gateway); update checks will fail until Wi-Fi has DNS")
-		return
+	if d := discoverDNS(); len(d.Servers) == 0 {
+		logLine("[net] no DNS server yet (getprop/dhcp/resolv.conf/gateway); update checks will look again")
+	} else {
+		logLine("[net] updater DNS resolver: %s (%s)", strings.Join(d.Servers, ","), d.Source)
 	}
-	logLine("[net] updater DNS resolver: %s (%s)", strings.Join(d.Servers, ","), d.Source)
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			servers := discoverDNS().Servers
-			if len(servers) == 0 {
-				return nil, fmt.Errorf("no DNS server discovered")
+			server := pickDNSServer(discoverDNS().Servers, address)
+			if server == "" {
+				return nil, fmt.Errorf("no DNS server; is the oven on Wi-Fi?")
 			}
-			var lastErr error
-			for _, server := range servers {
-				conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			return nil, lastErr
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
 		},
 	}
+}
+
+// pickDNSServer maps the server Go is about to try to one of the oven's.  With
+// no /etc/resolv.conf Go tries 127.0.0.1 and then ::1, so the second attempt
+// goes to the second server.  Dialing UDP never fails for a dead server, so
+// the fallback has to happen here.
+func pickDNSServer(servers []string, address string) string {
+	if len(servers) == 0 {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(address); err == nil && host == "::1" {
+		return servers[1%len(servers)]
+	}
+	return servers[0]
 }

@@ -40,3 +40,21 @@ func TestUniqueStrings(t *testing.T) {
 		t.Fatalf("uniqueStrings = %v, want %v", got, want)
 	}
 }
+
+func TestPickDNSServer(t *testing.T) {
+	two := []string{"192.168.1.1", "8.8.8.8"}
+	for _, tc := range []struct {
+		servers []string
+		address string
+		want    string
+	}{
+		{two, "127.0.0.1:53", "192.168.1.1"},
+		{two, "[::1]:53", "8.8.8.8"},
+		{two[:1], "[::1]:53", "192.168.1.1"},
+		{nil, "127.0.0.1:53", ""},
+	} {
+		if got := pickDNSServer(tc.servers, tc.address); got != tc.want {
+			t.Errorf("pickDNSServer(%v, %q) = %q, want %q", tc.servers, tc.address, got, tc.want)
+		}
+	}
+}
