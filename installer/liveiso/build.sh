@@ -20,6 +20,7 @@ chmod +x \
   "config/includes.chroot$PAYLOAD/install.sh" \
   "config/includes.chroot$PAYLOAD/backup.sh" \
   "config/includes.chroot$PAYLOAD/deploy_onoven.sh" \
+  "config/includes.chroot$PAYLOAD/read_partitions.py" \
   "config/includes.chroot$PAYLOAD/generate_certs.sh" \
   "config/includes.chroot$PAYLOAD/sign_leaf.sh" \
   "config/includes.chroot$PAYLOAD/tegrarcm" \

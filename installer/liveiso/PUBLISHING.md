@@ -31,7 +31,7 @@ JUNE_LR=/path/to/local-resources JUNE_ROOT=/path/to/June ./prepare_assets.sh
 
 | Input | Default source | Publish |
 |-------|----------------|---------|
-| `deploy_onoven.sh`, `june_bootclear.sh.onoven`, `june_reaper.sh.junelocal` | `onoven/` | yes |
+| `deploy_onoven.sh`, `read_partitions.py`, `june_bootclear.sh.onoven`, `june_reaper.sh.junelocal` | `onoven/` | yes |
 | `updater.json` (release public key/config) | `onoven/` | yes |
 | `generate_certs.sh`, `sign_leaf.sh` | `packaging/` | yes |
 | `install.sh`, `backup.sh` | embedded in `prepare_assets.sh` | yes |
