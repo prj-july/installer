@@ -1024,7 +1024,8 @@ if [ "$MODE" = "generate" ]; then
   echo "  2. Set the endpoint to $OVEN_IP (Connect by IP). The JuneDns helper advertises"
   echo "     $OVEN_HOST; use that name instead if it resolves. Add a local DNS entry if"
   echo "     multicast (mDNS) is blocked; the IP always works."
-  echo "  3. Install the per-home CA on the phone: $DIR/certs/ca.crt"
+  echo "  3. Install the per-home CA on the phone: download it from"
+  echo "     http://$OVEN_IP/local/ca.crt, or copy june-certs/ca.crt from the USB stick."
   echo "  4. Open the June app and pair/control the oven."
 else
   echo "Phone setup:"

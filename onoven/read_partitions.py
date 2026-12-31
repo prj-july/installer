@@ -133,6 +133,17 @@ def check_ext4(disk, name, first, count):
     return state
 
 
+def same_everywhere(disk, sectors):
+    """A dead eMMC controller answers every read with the same sector.
+
+    Zeros do not count: large parts of a working disk are empty.
+    """
+    step = max(1, (sectors - 1) // 63)
+    seen = {read_at(disk, lba * SECTOR, SECTOR)
+            for lba in [*range(0, sectors, step), sectors - 1]}
+    return len(seen) == 1 and any(seen.pop())
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -144,6 +155,9 @@ def main():
             primary = read_table(disk, sectors, 1)
             backup = read_table(disk, sectors, sectors - 1)
             if primary is None and backup is None:
+                if same_everywhere(disk, sectors):
+                    raise LayoutError("no partition table: the disk returns the same data "
+                                      "everywhere, so its storage chip has probably failed")
                 raise LayoutError("no intact partition table on the disk")
             found = locate(primary or backup, sectors)
             if primary and backup and locate(backup, sectors) != found:

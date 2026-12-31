@@ -476,7 +476,10 @@ func (u *Updater) Stage(ctx context.Context) (UpdateStatus, error) {
 	u.mu.RLock()
 	pending := u.pending
 	u.mu.RUnlock()
-	if pending != nil && pending.Sequence == manifest.Sequence && pending.ArtifactSHA256 == artifact.SHA256 {
+	// Read the staged file again before trusting it.  The boot script refuses a
+	// damaged one, so without this the update would stay "staged" forever.
+	if pending != nil && pending.Sequence == manifest.Sequence && pending.ArtifactSHA256 == artifact.SHA256 &&
+		fileHasSHA256(pending.ArtifactFile, artifact.SHA256) {
 		u.mu.Lock()
 		u.status.Pending = pendingUpdate(pending)
 		u.status.State = "staged"
@@ -519,6 +522,19 @@ func (u *Updater) Stage(ctx context.Context) (UpdateStatus, error) {
 	u.status.Available = releaseFromManifest(manifest, artifact, u.now().UTC())
 	u.mu.Unlock()
 	return u.Status(), nil
+}
+
+func fileHasSHA256(path, want string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(hash.Sum(nil)) == want
 }
 
 // commitTransaction stages one Chef APK as a boot-time update. fill writes the verified APK

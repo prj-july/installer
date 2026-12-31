@@ -208,6 +208,27 @@ func TestUpdaterStagesSignedArtifactAtomicallyAndIdempotently(t *testing.T) {
 	if got := fixture.artifactGets.Load(); got != 1 {
 		t.Fatalf("idempotent stage downloaded artifact %d times, want 1", got)
 	}
+
+	// A staged file damaged on disk, same size, is downloaded again.
+	staged := filepath.Join(txnDir, "chef_cookmodes.apk")
+	raw, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)/2] ^= 0xff
+	if err := os.WriteFile(staged, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err = u.Stage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fixture.artifactGets.Load(); got != 2 {
+		t.Fatalf("damaged staged file: artifact downloaded %d times, want 2", got)
+	}
+	if st.State != "staged" || !fileHasSHA256(u.pending.ArtifactFile, st.Pending.ArtifactSHA256) {
+		t.Fatalf("damaged staged file was not replaced: %+v", st)
+	}
 }
 
 func TestUpdaterRejectsBadSignatureHashTargetAndTraversal(t *testing.T) {

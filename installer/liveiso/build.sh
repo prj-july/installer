@@ -271,11 +271,17 @@ log_progress_line() {
   rate="${rec#* }"
   case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
   [ "$bytes" -le "$IMAGE_BYTES" ] || bytes="$IMAGE_BYTES"
+  if [ "$bytes" -eq "$IMAGE_BYTES" ]; then
+    # dd still has to flush the image, and a backup is then read back.
+    printf 'All 7.3 GiB copied - finishing, this can take several minutes'
+    return 0
+  fi
   pct=$(( bytes * 100 / IMAGE_BYTES ))
   copied="$(bytes_to_gib "$bytes")"
   remain=$(( IMAGE_BYTES - bytes ))
   if awk -v r="${rate:-0}" 'BEGIN { exit !(r > 0.1) }'; then
     eta_s="$(awk -v rem="$remain" -v r="$rate" 'BEGIN { printf "%d", (rem/1000000)/r }')"
+    [ "$eta_s" -ge 1 ] || eta_s=1
     if [ "$eta_s" -ge 90 ]; then
       eta="$(( eta_s / 60 )) min left"
     else
