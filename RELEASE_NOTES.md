@@ -4,6 +4,38 @@
 > until the replacement build is published. Root cause, evidence and recovery:
 > [`docs/incidents/2026-10-25-v0.9.0-chef-apk.md`](docs/incidents/2026-10-25-v0.9.0-chef-apk.md).
 
+# June Local installer v0.9.2 release notes
+
+Not released yet. Build, SHA-256 and size are filled in when the ISO passes
+the oven test in `docs/0.9.2/HANDOFF-FNG.md`.
+
+On v0.9.1 or older you need the USB stick once more. The update check in those
+versions can't reach the server, so it can't fetch its own fix.
+
+## Highlights
+
+- **More gen 2 ovens install.** The installer reads the partition positions
+  from the oven instead of assuming them. Some gen 2 ovens keep `/data` 256 MiB
+  earlier, and v0.9.1 stopped halfway on those.
+- **Nothing is written until the layout checks out.** If the partition table is
+  missing or damaged, the install stops first and says so.
+- **Check for update works on the oven** (#17). It uses the oven's own DNS,
+  also when Wi-Fi comes up late or the first DNS server is down, and it carries
+  its own CA bundle.
+- **`/local` has a new look** that matches the installer.
+- **Report a problem** shows exactly what it sends, and can prepare an email
+  instead.
+- **Updates** can go back to the previous app, or install from a file on ovens
+  without internet. The installer shows the update password as a QR code.
+- **A Project July tile** on the oven's home screen opens Updates. It also shows
+  the installed version and turns phone access to `/local` on or off.
+- The installer waits the full 60 seconds for the oven's storage, and names a
+  disk that reports the wrong size.
+- A failed install no longer leaves the oven's disk attached to the computer.
+- Guided programs (proof, slow cook, recipes) work offline again.
+
+---
+
 # June Local installer v0.9.1 release notes
 
 Released: 2026-10-25
